@@ -1,6 +1,11 @@
 // ============================================================
-// ADMIN PANEL - RND STAKING (Final v14)
+// ADMIN PANEL - RND STAKING (Final v15)
 // ============================================================
+// Changes from v14 (v15):
+//   - ✅ LIVE UPDATE: ab input me cursor hone par bhi screen live update hoti hai (typed text/filter safe rehta hai)
+//   - ✅ New withdrawal aate hi toast + browser tab title me pending count
+//   - ✅ Refund wallet fallback ab currency se (USDT->referralWallet, RND->rndWallet)
+//   - ✅ Naye Rules ke 'admin' node me audit log (admin/audit_log) wapas chalu
 // Changes from v13:
 //   - ✅ NEW: Dono admin emails se login (admin@rndstaking.com + randigital236@gmail.com)
 //   - ✅ FIXED: Withdrawal REJECT par balance wapas wallet me (Withdrawal page jaisa)
@@ -80,6 +85,7 @@ function escapeHtml(text) {
     div.textContent = String(text);
     return div.innerHTML;
 }
+function escapeHtmlPlain(t) { return String(t == null ? '' : t); }
 function escapeAttr(text) {
     if (text === null || text === undefined) return '';
     return String(text).replace(/&/g, '&amp;').replace(/"/g, '&quot;')
@@ -89,13 +95,56 @@ function escapeAttr(text) {
 // ============================================================
 // SAFE RENDER (Prevents input loss on live updates)
 // ============================================================
-function safeRender() {
-    const a = document.activeElement;
+let renderTimer = null;
+
+function captureUiState() {
+    const st = { values: {}, focusId: null, selStart: null, selEnd: null, scrollY: window.scrollY };
     const box = document.getElementById('adminContent');
-    if (a && ['INPUT','SELECT','TEXTAREA'].includes(a.tagName) && box && box.contains(a)) {
-        return;
+    if (!box) return st;
+    box.querySelectorAll('input[id], select[id], textarea[id]').forEach(el => {
+        if (el.type === 'hidden') return;
+        st.values[el.id] = (el.type === 'checkbox' || el.type === 'radio')
+            ? { checked: el.checked } : { value: el.value };
+    });
+    const a = document.activeElement;
+    if (a && a.id && box.contains(a)) {
+        st.focusId = a.id;
+        try { st.selStart = a.selectionStart; st.selEnd = a.selectionEnd; } catch (e) { /* ignore */ }
     }
-    renderDashboard();
+    return st;
+}
+
+function restoreUiState(st) {
+    for (const id in st.values) {
+        const el = document.getElementById(id);
+        if (!el) continue;
+        const v = st.values[id];
+        if ('checked' in v) el.checked = v.checked;
+        else if (el.value !== v.value) el.value = v.value;
+    }
+    // Search/filter boxes: filter dobara lagao
+    ['userSearchInput', 'tabSearchBox', 'adjustSearchInput'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el && el.value) el.dispatchEvent(new Event('input'));
+    });
+    if (st.focusId) {
+        const f = document.getElementById(st.focusId);
+        if (f) {
+            f.focus();
+            try { if (st.selStart !== null) f.setSelectionRange(st.selStart, st.selEnd); } catch (e) { /* number input etc. */ }
+        }
+    }
+    window.scrollTo(0, st.scrollY);
+}
+
+// Live update: ek saath aaye kai events ek hi render me merge (250ms), input value/focus safe
+function safeRender() {
+    clearTimeout(renderTimer);
+    renderTimer = setTimeout(() => {
+        const st = captureUiState();
+        renderDashboard();
+        restoreUiState(st);
+    }, 250);
 }
 
 // ============================================================
@@ -237,12 +286,24 @@ document.getElementById('logoutBtn').addEventListener('click', async function() 
     try { await signOut(auth); } catch (error) { showToast('❌ Logout error: ' + error.message, 'error'); }
 });
 
+
+// Audit log (naye Rules ke "admin" node me) — fail ho to main kaam par asar nahi
+async function writeAuditLog(record) {
+    try {
+        const id = record.txId || ('log_' + Date.now() + '_' + Math.random().toString(36).substr(2, 6));
+        await update(ref(db, `admin/audit_log/${id}`), { ...record, loggedAt: Date.now(), loggedBy: auth.currentUser?.email || 'admin' });
+    } catch (e) {
+        console.warn('Audit log write failed (non-critical):', e);
+    }
+}
+
 // ============================================================
 // 🔥 WITHDRAWAL — SAFE STATUS UPDATE (+ REFUND ON REJECT)
 // ============================================================
 // Reject par: user ka deducted amount wapas uske wallet me jata hai.
 //  - Amount  : deductedAmount (agar nahi to withdrawal ka amount)
-//  - Wallet  : deductedFromWallet / walletType / sourceWallet / fromWallet (nahi to depositWallet)
+//  - Wallet  : deductedFromWallet / walletType / sourceWallet / fromWallet
+//              (kuch na mile to currency se: RND -> rndWallet, baaki -> referralWallet)
 //  - Agar tx me deducted === false likha ho to refund nahi hota
 //  - Dobara refund kabhi nahi hota (refunded flag + pending-only check)
 // ============================================================
@@ -300,7 +361,8 @@ async function updateWithdrawalStatusAtomic(uid, withdrawalId, newStatus, remark
                         targetTx.deductedFromWallet, targetTx.walletType,
                         targetTx.sourceWallet, targetTx.fromWallet
                     ];
-                    const refundWallet = walletCandidates.find(w => VALID_WALLETS.includes(w)) || 'depositWallet';
+                    const fallbackWallet = String(targetTx.currency || '').toUpperCase() === 'RND' ? 'rndWallet' : 'referralWallet';
+                    const refundWallet = walletCandidates.find(w => VALID_WALLETS.includes(w)) || fallbackWallet;
 
                     if (refundAmount > 0 && isFinite(refundAmount)) {
                         const currentBal = Number(currentData[refundWallet] || 0);
@@ -329,6 +391,7 @@ async function updateWithdrawalStatusAtomic(uid, withdrawalId, newStatus, remark
 
         if (result.committed) {
             finalResult = { success: true, refund: refundInfo };
+            writeAuditLog({ type: 'withdrawal_' + newStatus, uid, withdrawalId, status: newStatus, remark: remark || '', refund: refundInfo || null, timestamp: now });
             await syncWithdrawalAcrossLocations(withdrawalId, newStatus, remark);
         } else {
             const snap = await get(userRef);
@@ -466,6 +529,7 @@ async function processAdminAdjustment(uid, walletType, amount, type, description
             return { success: false, error: 'Transaction not committed' };
         }
 
+        writeAuditLog({ ...auditRecord, uid });
         return { success: true, txId: txId, newBalance: auditRecord?.newBalance };
     } catch (error) {
         console.error('Admin adjustment error:', error);
@@ -724,6 +788,10 @@ function processTransactionForActivity(tx, user, uid, txId) {
         desc = `<strong>${escapeHtml(user.name || user.username || 'Unknown')}</strong> received referral bonus from <strong style="color:#fbbf24;">${escapeHtml(String(fromName))}</strong>`;
     }
 
+    if (tx.type === 'withdrawal' && String(tx.status || 'pending').toLowerCase() === 'pending') {
+        showToast(`🔔 Naya withdrawal request: ${escapeHtmlPlain(user.name || user.username || 'User')} — ${Number(tx.amount) || 0} ${tx.currency || ''}`, 'warning');
+    }
+
     pushActivity({
         id: `tx_${uid}_${txId}`,
         type, icon, title, desc, user, uid,
@@ -905,6 +973,8 @@ function renderDashboard() {
     const stats = computeStats();
     const currentRate = allSettings.rate || 1.00;
     const pendingCounts = countPendingItems();
+    const pendingTotal = pendingCounts.pendingWithdrawals + pendingCounts.pendingDeposits;
+    document.title = (pendingTotal > 0 ? `(${pendingTotal}) ` : '') + 'Admin Panel - RND Staking';
 
     document.getElementById('adminContent').innerHTML = `
         <div class="row g-4">
@@ -1270,7 +1340,7 @@ function renderWithdrawalsTab() {
                     <i class="bi bi-arrow-up-circle text-success me-2"></i>Withdrawals (${list.length})
                     ${pendingCount > 0 ? `<span class="tab-count-badge pending">${pendingCount} pending</span>` : ''}
                 </div>
-                <input type="text" class="search-box" placeholder="Search by user..." oninput="filterWithdrawals(this.value)">
+                <input type="text" id="tabSearchBox" class="search-box" placeholder="Search by user..." oninput="filterWithdrawals(this.value)">
             </div>
             <div class="table-responsive">
                 <table class="table table-custom" id="withdrawalsTable">
@@ -1337,7 +1407,7 @@ window.rejectWithdrawal = async function(uid, withdrawalId) {
         if (result.refund) {
             const walletLabel = result.refund.wallet === 'depositWallet' ? 'Deposit Wallet'
                               : result.refund.wallet === 'referralWallet' ? 'Referral Wallet' : 'RND Wallet';
-            showToast(`❌ Rejected — $${result.refund.amount.toFixed(2)} wapas ${walletLabel} me refund ho gaya`, 'success');
+            showToast(`❌ Rejected — ${result.refund.amount} wapas ${walletLabel} me refund ho gaya (naya balance: ${result.refund.newBalance})`, 'success');
         } else {
             showToast('❌ Rejected (refund nahi hua — original deduction nahi mili)', 'warning');
         }
@@ -1360,7 +1430,7 @@ function renderDepositsTab() {
                     <i class="bi bi-arrow-down-circle text-success me-2"></i>Deposits (${list.length})
                     ${pendingCount > 0 ? `<span class="tab-count-badge pending">${pendingCount} pending</span>` : ''}
                 </div>
-                <input type="text" class="search-box" placeholder="Search by user..." oninput="filterDeposits(this.value)">
+                <input type="text" id="tabSearchBox" class="search-box" placeholder="Search by user..." oninput="filterDeposits(this.value)">
             </div>
             <div class="table-responsive">
                 <table class="table table-custom" id="depositsTable">
@@ -1471,7 +1541,7 @@ function renderUsersTab() {
         <div class="card-glass">
             <div class="d-flex flex-wrap justify-content-between align-items-center mb-3">
                 <div class="card-title" style="margin-bottom:0;"><i class="bi bi-people text-success me-2"></i>All Users (${filteredUsers.length})</div>
-                <input type="text" class="search-box" placeholder="Search by name..." oninput="filterUsers(this.value)">
+                <input type="text" id="tabSearchBox" class="search-box" placeholder="Search by name..." oninput="filterUsers(this.value)">
             </div>
             <div class="table-responsive">
                 <table class="table table-custom" id="usersTable">
@@ -1668,7 +1738,7 @@ function renderPackagesTab() {
         <div class="card-glass">
             <div class="d-flex flex-wrap justify-content-between align-items-center mb-3">
                 <div class="card-title" style="margin-bottom:0;"><i class="bi bi-box-seam text-success me-2"></i>All Packages (${allPackages.length})</div>
-                <input type="text" class="search-box" placeholder="Search by user..." oninput="filterPackages(this.value)">
+                <input type="text" id="tabSearchBox" class="search-box" placeholder="Search by user..." oninput="filterPackages(this.value)">
             </div>
             <div class="table-responsive">
                 <table class="table table-custom" id="packagesTable">
