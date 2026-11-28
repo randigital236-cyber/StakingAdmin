@@ -293,10 +293,7 @@
         .nav-tabs-custom .nav-link.active { color: #2ecc71; background: rgba(46,204,113,0.1); }
         .nav-tabs-custom .nav-link i { margin-right: 8px; }
 
-        /* ============================================================
-           🆕 QUICK NAV BUTTONS (Rank Reward + Direct Offer)
-           Dashboard के ऊपर, tabs के साथ
-           ============================================================ */
+        /* QUICK NAV BUTTONS (Rank Reward + Direct Offer) */
         .quick-nav-section {
             display: flex; flex-wrap: wrap; gap: 12px;
             margin-bottom: 20px;
@@ -341,9 +338,6 @@
             transform: translateY(-2px);
             box-shadow: 0 6px 20px rgba(167,139,250,0.25);
         }
-        /* ============================================================
-           END QUICK NAV BUTTONS
-           ============================================================ */
 
         .toast-container { position: fixed; top: 20px; right: 20px; z-index: 9999; max-width: 400px; }
         .toast-custom {
@@ -353,6 +347,7 @@
             color: #f0f4ff; box-shadow: 0 10px 40px rgba(0,0,0,0.5);
             display: flex; align-items: center; gap: 12px;
             animation: slideIn 0.4s ease; margin-bottom: 10px;
+            transition: opacity 0.3s ease, transform 0.3s ease;
         }
         .toast-custom.success { border-left: 4px solid #2ecc71; }
         .toast-custom.error { border-left: 4px solid #ef4444; }
@@ -434,19 +429,20 @@
 
         <form id="loginForm">
             <div class="mb-3">
+                <!-- Dono admin emails me se koi bhi yahan daal sakte hain -->
                 <input type="email" id="adminEmail" class="form-control form-control-custom"
-                       placeholder="Admin Email" value="admin@rndstaking.com" required>
+                       placeholder="Admin Email" autocomplete="username" required>
             </div>
             <div class="mb-3">
                 <input type="password" id="adminPasswordInput" class="form-control form-control-custom"
-                       placeholder="Enter password" autofocus required>
+                       placeholder="Enter password" autocomplete="current-password" autofocus required>
             </div>
             <button type="submit" class="btn-primary-custom" id="loginBtn">
                 <i class="bi bi-shield-lock me-2"></i>Login
             </button>
         </form>
         <p class="text-muted small mt-3">
-            <i class="bi bi-info-circle me-1"></i> Email: admin@rndstaking.com
+            <i class="bi bi-info-circle me-1"></i> Sirf authorized admin email se login karein
         </p>
         <div id="loginError" class="text-danger small mt-2" style="display:none;"></div>
     </div>
