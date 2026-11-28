@@ -52,6 +52,21 @@ let previousSnapshot = { users: new Set(), packages: new Set(), transactions: ne
 let mobileAdjustUser = null;
 let adjustSearchTimeout = null, topSearchTimeout = null, renderTimer = null;
 const tabSearch = {}, tabLimit = {};
+// ✅ Extra data sources (sirf latest records, limit ke saath) - jahan bhi naya transaction save ho, panel me dikhe
+let globalTx = {}, rootW = {}, rootT = {}, rootD = {};
+const srcInfo = {};
+const EXT_LIMIT = 200;
+
+function tsOf(t) {
+    for (const k of ['timestamp', 'createdAt', 'date', 'time', 'requestedAt']) {
+        const v = t[k];
+        if (v === undefined || v === null || v === '') continue;
+        if (typeof v === 'number') return v;
+        const n = Number(v); if (isFinite(n) && n > 0) return n;
+        const p = Date.parse(v); if (!isNaN(p)) return p;
+    }
+    return 0;
+}
 
 // ============================================================
 // HELPERS
@@ -235,8 +250,9 @@ onAuthStateChanged(auth, (user) => {
 // WITHDRAWAL - SAFE STATUS UPDATE (logic same as v13)
 // ============================================================
 async function updateWithdrawalStatusAtomic(uid, withdrawalId, newStatus, remark = '') {
-    if (!uid || !withdrawalId) return { success: false, error: 'Missing uid or withdrawalId' };
+    if (!withdrawalId) return { success: false, error: 'Missing withdrawalId' };
     if (!['approved', 'rejected'].includes(newStatus)) return { success: false, error: 'Invalid target status' };
+    if (!uid) return await updateWithdrawalViaRecords('', withdrawalId, newStatus, remark);
     const userRef = ref(db, 'users/' + uid);
     const now = Date.now();
     try {
@@ -266,14 +282,63 @@ async function updateWithdrawalStatusAtomic(uid, withdrawalId, newStatus, remark
         });
         if (result.committed) { await syncWithdrawalAcrossLocations(withdrawalId, newStatus, remark); return { success: true }; }
         const snap = await get(userRef);
-        if (!snap.exists()) return { success: false, error: 'User data not found' };
-        const txs = snap.val().transactions || {};
+        const txs = snap.exists() ? (snap.val().transactions || {}) : {};
         const found = Object.values(txs).find(t => t && t.type === 'withdrawal' && t.withdrawalId === withdrawalId);
-        return found ? { success: false, error: `Already processed (current status: ${found.status})` } : { success: false, error: 'Withdrawal not found' };
+        if (found) return { success: false, error: `Already processed (current status: ${found.status})` };
+        // user ke andar record nahi => withdrawals / transactions node wale record se process karo
+        return await updateWithdrawalViaRecords(uid, withdrawalId, newStatus, remark);
     } catch (err) {
         console.error('Withdrawal status update error:', err);
         return { success: false, error: err.message || 'Transaction failed' };
     }
+}
+
+// ✅ Jab withdrawal record users/<uid>/transactions me na ho (sirf withdrawals / transactions node me ho)
+async function updateWithdrawalViaRecords(uid, wid, newStatus, remark) {
+    const found = [];
+    for (const path of ['withdrawals', 'transactions']) {
+        try {
+            const s = await get(query(ref(db, path), orderByChild('withdrawalId'), equalTo(wid)));
+            s.forEach(c => { found.push({ path: path + '/' + c.key, ref: c.ref }); });
+        } catch (e) { console.warn('find record:', path, e.message); }
+    }
+    try {
+        const s = await get(ref(db, 'withdrawals/' + wid));
+        if (s.exists() && !found.some(f => f.path === 'withdrawals/' + wid)) found.push({ path: 'withdrawals/' + wid, ref: s.ref });
+    } catch (e) { }
+    if (!found.length) return { success: false, error: 'Withdrawal not found' };
+    const primary = found.find(f => f.path.startsWith('withdrawals/')) || found[0];
+    const now = Date.now();
+    let info = null;
+    const res = await runTransaction(primary.ref, (cur) => {
+        if (!cur) return cur;
+        if (String(cur.status || 'pending').toLowerCase() !== 'pending') return;
+        info = { deducted: cur.deducted === true, amt: Number(cur.deductedAmount) || 0, wallet: cur.deductedFromWallet || 'depositWallet', uid: cur.uid || cur.userId || uid };
+        const next = { ...cur, status: newStatus, updatedAt: now, processedAt: now, processedBy: 'admin', isFinalized: true };
+        if (remark) next.remark = remark;
+        return next;
+    });
+    if (!res.committed || !info) return { success: false, error: 'Already processed (ya record badal gaya)' };
+
+    let note = '';
+    if (newStatus === 'rejected') {
+        if (info.deducted && !info.uid) { await update(primary.ref, { status: 'pending', isFinalized: null, processedAt: null, processedBy: null }).catch(() => { }); return { success: false, error: 'User UID record me nahi mila, withdrawal pending hi rakha gaya' }; }
+        if (info.deducted && info.amt > 0 && isFinite(info.amt)) {
+            try {
+                const r2 = await runTransaction(ref(db, `users/${info.uid}/${info.wallet}`), (b) => Math.round((Number(b || 0) + info.amt) * 1e8) / 1e8);
+                if (!r2.committed) throw new Error('refund not committed');
+                await update(primary.ref, { refunded: true, refundedAt: now, refundedAmount: info.amt, refundedToWallet: info.wallet });
+            } catch (e) {
+                // refund fail => withdrawal wapas pending (retry ho sake)
+                await update(primary.ref, { status: 'pending', isFinalized: null, processedAt: null, processedBy: null }).catch(() => { });
+                return { success: false, error: 'Refund fail hua, withdrawal pending hi rakha gaya: ' + e.message };
+            }
+        } else {
+            note = '⚠️ Rejected, par refund ki detail record me nahi mili - Users tab se manual credit karein.';
+        }
+    }
+    await syncWithdrawalAcrossLocations(wid, newStatus, remark);
+    return { success: true, note };
 }
 
 // ✅ Pehle poore nodes download hote the; ab indexed query (sirf wahi 1 record). Ek jagah fail ho to doosri nahi rukti.
@@ -345,15 +410,24 @@ function setupRealtimeListeners() {
         const nu = snap.exists() ? snap.val() : {};
         detectActivityFromUsers(nu);
         allUsers = nu;
-        extractTransactionsFromUsers();
+        srcInfo.users = { ok: true };
+        rebuildTransactions();
         if (isDataLoaded) safeRender();
-    }, (e) => { console.error('Users listener error:', e); showToast('⚠️ Error loading users: ' + e.message, 'error'); });
+    }, (e) => { srcInfo.users = { ok: false, error: e.message }; console.error('Users listener error:', e); showToast('⚠️ Error loading users: ' + e.message, 'error'); });
 
-    // global transactions: pehle POORA node aata tha, ab sirf last 50 (timestamp indexed hai)
-    dataListeners.globalTransactions = onValue(query(ref(db, 'transactions'), orderByChild('timestamp'), limitToLast(50)), (snap) => {
-        detectActivityFromGlobalTransactions(snap.exists() ? snap.val() : {});
-        if (isDataLoaded) safeRender();
-    }, (e) => console.error('Global transactions listener error:', e));
+    // baaki sources: sirf latest records (limit) - kam download, par naya data kahin bhi save ho to dikh jaye
+    const watch = (name, q, setter) => {
+        dataListeners[name] = onValue(q, (snap) => {
+            setter(snap.exists() ? snap.val() : {});
+            srcInfo[name] = { ok: true };
+            rebuildTransactions();
+            if (isDataLoaded) safeRender();
+        }, (e) => { srcInfo[name] = { ok: false, error: e.message }; console.error(name + ' listener error:', e); showToast(`⚠️ ${name} load error: ${e.message}`, 'error'); });
+    };
+    watch('transactions', query(ref(db, 'transactions'), orderByChild('timestamp'), limitToLast(EXT_LIMIT)), (v) => { globalTx = v; });
+    watch('withdrawals', query(ref(db, 'withdrawals'), limitToLast(EXT_LIMIT)), (v) => { rootW = v; });
+    watch('transfers', query(ref(db, 'transfers'), limitToLast(EXT_LIMIT)), (v) => { rootT = v; });
+    watch('deposits', query(ref(db, 'deposits'), orderByChild('timestamp'), limitToLast(EXT_LIMIT)), (v) => { rootD = v; });
 
     dataListeners.settings = onValue(ref(db, 'settings'), (snap) => {
         allSettings = snap.exists() ? snap.val() : { rate: 1.00 };
@@ -368,19 +442,84 @@ function setupRealtimeListeners() {
     document.getElementById('dbStatus').innerHTML = '<i class="bi bi-database"></i> Connected';
 }
 
-function extractTransactionsFromUsers() {
-    allTransactions = []; allPackages = [];
+function txKeys(t, uid) {
+    const k = [];
+    if (t.withdrawalId) k.push('w:' + t.withdrawalId);
+    k.push(`${uid}|${t.txId || t.id}`);
+    k.push(`${uid}|${t.type}|${num(t.amount)}|${t.timestamp}`);
+    return k;
+}
+
+// Sab sources ko milakar ek list (duplicate hata kar). users ke andar wala record pehle, baaki sirf jo wahan na ho.
+function rebuildTransactions() {
+    const out = [], seen = new Set();
+    allPackages = [];
     for (const uid in allUsers) {
         const user = allUsers[uid];
         if (!isRealUser(user)) continue;
         const txs = user.transactions || {};
-        // ✅ id/uid/user ab spread ke BAAD set hote hain (tx ke andar uid field ho to galat user nahi banta)
-        for (const id in txs) allTransactions.push({ ...txs[id], id, uid, user, source: 'user_transactions' });
+        // id/uid/user spread ke BAAD set hote hain (tx ke andar uid field ho to galat user nahi banta)
+        for (const id in txs) {
+            const t = { ...txs[id], id, uid, user, _src: 'user' };
+            t.timestamp = tsOf(t);
+            txKeys(t, uid).forEach(k => seen.add(k));
+            out.push(t);
+        }
         const pkgs = user.packages || {};
         for (const id in pkgs) allPackages.push({ ...pkgs[id], id, uid, user });
     }
-    allTransactions.sort((a, b) => num(b.timestamp) - num(a.timestamp));
+    const addExt = (map, src, defType) => {
+        for (const key in map) {
+            const r = map[key];
+            if (!r || typeof r !== 'object') continue;
+            const uid = r.uid || r.userId || r.userUid || r.fromUid || r.senderUid || '';
+            if (allUsers[uid] && !isRealUser(allUsers[uid])) continue;
+            const t = { ...r, id: key, uid, user: allUsers[uid] || null, _src: src, _key: key };
+            if (!t.type && defType) t.type = defType;
+            t.timestamp = tsOf(t);
+            const keys = txKeys(t, uid);
+            if (keys.some(k => seen.has(k))) continue;
+            keys.forEach(k => seen.add(k));
+            out.push(t);
+        }
+    };
+    addExt(rootW, 'withdrawals', 'withdrawal');
+    addExt(globalTx, 'transactions', '');
+    addExt(rootT, 'transfers', 'transfer_sent');
+    addExt(rootD, 'deposits', 'deposit');
+    out.sort((a, b) => num(b.timestamp) - num(a.timestamp));
+    allTransactions = out;
     allPackages.sort((a, b) => num(b.timestamp) - num(a.timestamp));
+
+    // jo records sirf extra sources me hain unki live-activity entry
+    for (const t of out) {
+        if (t._src === 'user') continue;
+        const k = `gx_${t._src}_${t._key}`;
+        if (previousSnapshot.transactions.has(k)) continue;
+        previousSnapshot.transactions.add(k);
+        if (previousSnapshot.initialized) processTransactionForActivity(t, t.user || { name: 'Unknown' }, t.uid || 'x', t._key);
+    }
+}
+
+function diagHtml() {
+    const maps = { transactions: globalTx, withdrawals: rootW, transfers: rootT, deposits: rootD };
+    const embedded = allTransactions.filter(t => t._src === 'user');
+    const newest = (arr) => arr.reduce((m, t) => Math.max(m, num(t.timestamp)), 0);
+    const chip = (label, count, latest, info) => {
+        const bad = info && info.ok === false;
+        const col = bad ? '#f87171' : '#2ecc71';
+        return `<span style="display:inline-block;margin:2px 6px 2px 0;padding:3px 10px;border-radius:12px;font-size:0.72rem;background:rgba(255,255,255,0.04);border:1px solid ${col}55;color:${col};">${escapeHtml(label)}: ${bad ? 'ERROR ' + escapeHtml(info.error || '') : count + ' · ' + (latest ? escapeHtml(relativeTime(latest)) : '—')}</span>`;
+    };
+    let html = chip('users/transactions', embedded.length, newest(embedded), srcInfo.users);
+    let extNewest = 0;
+    for (const n in maps) {
+        const arr = Object.values(maps[n]).map(v => ({ timestamp: v && typeof v === 'object' ? tsOf(v) : 0 }));
+        const nw = newest(arr); extNewest = Math.max(extNewest, nw);
+        html += chip(n, arr.length, nw, srcInfo[n]);
+    }
+    const warn = (extNewest - newest(embedded) > 3600000)
+        ? '<div style="color:#fbbf24;font-size:0.75rem;margin-top:4px;">⚠️ Users ke andar naye transactions save nahi ho rahe, isliye baaki sources se dikha rahe hain.</div>' : '';
+    return `<div class="card-glass mb-3" style="padding:0.8rem 1rem;"><div style="font-size:0.72rem;color:#8899bb;margin-bottom:4px;">📡 Data sources (count · latest entry)</div>${html}${warn}</div>`;
 }
 
 // ============================================================
@@ -463,37 +602,19 @@ function processTransactionForActivity(tx, user, uid, txId) {
         const o = counterparty(tx, true);
         icon = 'bi-send-fill'; title = 'Transfer'; type = 'deposit'; amountType = 'debit';
         desc = `<strong>${nameOf(user)}</strong> sent to <strong style="color:#60a5fa;">${escapeHtml(o.name)}</strong>` + (wl(txWallet(tx)) ? ` · ${escapeHtml(wl(txWallet(tx)))}` : '');
-    } else if (ACT[type0]) {
-        [icon, title, amountType, type] = ACT[type0];
+    } else if (ACT[type0] || /release/i.test(type0)) {
+        [icon, title, amountType, type] = ACT[type0] || ACT.daily_release;
         if (/commission|bonus/.test(type0)) {
             const from = tx.fromName || tx.fromUsername || tx.fromUid || 'a user';
             const lvl = tx.level || tx.referralLevel;
             desc = `<strong>${nameOf(user)}</strong> received ${escapeHtml(title.toLowerCase())} from <strong style="color:#fbbf24;">${escapeHtml(String(from))}</strong>${lvl ? ` (L${escapeHtml(String(lvl))})` : ''}`;
-        } else if (type0 === 'daily_release') {
+        } else if (/release/i.test(type0)) {
             desc = `<strong>${nameOf(user)}</strong> received daily release${tx.day ? ` · Day ${escapeHtml(String(tx.day))}` : ''}`;
-            if (statusOf(tx.status) === 'pending') title = 'Pending Release';
+            if (statusOf(tx.status) === 'pending' || /pending/i.test(type0)) title = 'Pending Release';
         }
     }
     pushActivity({ id: `tx_${uid}_${txId}`, type, icon, title, desc, user, uid, amountText: amountText(tx), amountType,
         refId: tx.withdrawalId || txId, timestamp: tx.timestamp || Date.now(), status: tx.status || 'completed' });
-}
-
-function detectActivityFromGlobalTransactions(globalTx) {
-    for (const txId in globalTx) {
-        const tx = globalTx[txId];
-        if (!tx || !['referral_commission', 'level_commission', 'direct_commission', 'team_commission', 'referral_bonus'].includes(tx.type)) continue;
-        const gKey = `gtx_${txId}`;
-        if (previousSnapshot.transactions.has(gKey)) continue;
-        previousSnapshot.transactions.add(gKey);
-        if (!previousSnapshot.initialized) continue;
-        const rUid = tx.uid || tx.userId || tx.toUid || null;
-        const rec = (rUid && allUsers[rUid]) || { name: 'Unknown', username: 'N/A' };
-        const from = tx.fromName || tx.fromUsername || tx.fromUid || tx.sourceUserName || 'a user';
-        const lvl = tx.level || tx.referralLevel;
-        pushActivity({ id: gKey, type: 'reward', icon: 'bi-people-fill', title: (ACT[tx.type] || ACT.referral_commission)[1],
-            desc: `<strong>${nameOf(rec)}</strong> earned from <strong style="color:#fbbf24;">${escapeHtml(String(from))}</strong>${lvl ? ` (Level ${escapeHtml(String(lvl))})` : ''}`,
-            user: rec, uid: rUid, amountText: amountText(tx), amountType: 'credit', refId: txId, timestamp: tx.timestamp || Date.now(), status: tx.status || 'completed' });
-    }
 }
 
 // ============================================================
@@ -802,9 +923,9 @@ window.handleTopSearch = function (query) {
 // DASHBOARD + ACTIVITY TABS
 // ============================================================
 function renderDashboardTab() {
-    const recent = allTransactions.slice(0, 20);
-    if (!recent.length) return `<div class="card-glass"><div class="card-title"><i class="bi bi-clock-history text-success me-2"></i>Recent Transactions</div>${emptyBox('No recent activity')}</div>`;
-    return `<div class="card-glass"><div class="card-title"><i class="bi bi-clock-history text-success me-2"></i>Recent Transactions</div>
+    const recent = allTransactions.slice(0, 30);
+    if (!recent.length) return diagHtml() + `<div class="card-glass"><div class="card-title"><i class="bi bi-clock-history text-success me-2"></i>Recent Transactions</div>${emptyBox('No recent activity')}</div>`;
+    return diagHtml() + `<div class="card-glass"><div class="card-title"><i class="bi bi-clock-history text-success me-2"></i>Recent Transactions</div>
         <div class="table-responsive"><table class="table table-custom"><thead><tr><th>Type</th><th>User</th><th>Amount</th><th>Status</th><th>Date</th></tr></thead><tbody>
         ${recent.map(t => `<tr><td><i class="bi ${getTypeIcon(t.type)}" style="color:${DEBIT_TYPES.includes(t.type) ? '#f87171' : '#2ecc71'};"></i> ${escapeHtml(getTypeLabel(t.type))}</td>
             <td><strong>${escapeHtml(t.user?.name || 'Unknown')}</strong></td><td>${amountCell(t)}</td><td>${statusBadge(t.status)}</td>
@@ -842,13 +963,13 @@ window.clearActivityFeed = function () { activityFeed = []; seenActivityIds.clea
 window.approveWithdrawal = async function (uid, wid) {
     if (!confirm('✅ Approve this withdrawal?')) return;
     const r = await updateWithdrawalStatusAtomic(uid, wid, 'approved');
-    if (r.success) { showToast('✅ Approved!', 'success'); setTimeout(renderDashboard, 500); } else showToast('❌ ' + (r.error || 'Failed'), 'error');
+    if (r.success) { showToast(r.note || '✅ Approved!', r.note ? 'warning' : 'success'); setTimeout(renderDashboard, 500); } else showToast('❌ ' + (r.error || 'Failed'), 'error');
 };
 window.rejectWithdrawal = async function (uid, wid) {
     const remark = prompt('❌ Reason for rejection (optional):');
     if (remark === null) return;
     const r = await updateWithdrawalStatusAtomic(uid, wid, 'rejected', remark);
-    if (r.success) { showToast('❌ Rejected + refund (if applicable)', 'success'); setTimeout(renderDashboard, 500); } else showToast('❌ ' + (r.error || 'Failed'), 'error');
+    if (r.success) { showToast(r.note || '❌ Rejected + refund wapas wallet me', r.note ? 'warning' : 'success'); setTimeout(renderDashboard, 500); } else showToast('❌ ' + (r.error || 'Failed'), 'error');
 };
 
 // ============================================================
@@ -1012,5 +1133,5 @@ const TYPE_LABELS = { deposit: 'Deposit', withdrawal: 'Withdrawal', package: 'Pa
 const TYPE_ICONS = { deposit: 'bi-arrow-down-circle', withdrawal: 'bi-arrow-up-circle', package: 'bi-box-seam', transfer_sent: 'bi-arrow-up-right', transfer_received: 'bi-arrow-down-left',
     referral_commission: 'bi-people', daily_release: 'bi-clock-history', admin_credit: 'bi-plus-circle', admin_debit: 'bi-dash-circle', bonus: 'bi-gift', package_completed: 'bi-check-circle',
     direct_offer_withdrawal: 'bi-gift-fill', level_commission: 'bi-people-fill', direct_commission: 'bi-people-fill', team_commission: 'bi-diagram-3', referral_bonus: 'bi-gift-fill' };
-function getTypeLabel(t) { return TYPE_LABELS[t] || (isSwapType(t) ? 'Swap' : String(t || 'Transaction')); }
+function getTypeLabel(t) { return TYPE_LABELS[t] || (isSwapType(t) ? 'Swap' : String(t || 'Transaction').replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase())); }
 function getTypeIcon(t) { return TYPE_ICONS[t] || (isSwapType(t) ? 'bi-arrow-left-right' : 'bi-circle'); }
