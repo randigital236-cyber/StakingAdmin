@@ -1,10 +1,14 @@
 // ============================================================
-// RANK REWARD ADMIN — JavaScript (Read-Only)
+// RANK REWARD ADMIN — JavaScript (Read-Only)  [v2 - dual admin]
 // ============================================================
 // ⚠️ STANDALONE FILE
 // ⚠️ Does NOT modify admin.js or admin-gss.js
 // ⚠️ Only READS from: users/*, rankRewards/*/*
 // ⚠️ NO writes, NO updates, NO deletes
+//
+// v2 change: Dono admin emails se access
+//   (admin@rndstaking.com + randigital236@gmail.com)
+//   Pehle sirf wahi email chalta tha jisme "admin" shabd ho.
 // ============================================================
 
 import { initializeApp } from "firebase/app";
@@ -28,6 +32,21 @@ const firebaseConfig = {
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getDatabase(app);
+
+// ============================================================
+// ADMIN ACCESS (Firebase Rules wale dono admin emails)
+// ============================================================
+const ADMIN_EMAILS = [
+    'admin@rndstaking.com',
+    'randigital236@gmail.com'
+];
+function isAdminEmail(email) {
+    return ADMIN_EMAILS.includes(String(email || '').trim().toLowerCase());
+}
+
+// Main admin page ka naam (login yahin hota hai). Agar aapka main admin page
+// "admin.html" hai to sirf neeche ki line me 'admin.html' kar dein.
+const MAIN_ADMIN_PAGE = 'index.html';
 
 // ============================================================
 // RANK DEFINITIONS (matches user-side rank system)
@@ -58,6 +77,7 @@ let displayLimit = 50;        // Load more pagination
 let usersListenerOff = null;
 let rewardsListenerOff = null;
 let dataReady = false;
+let panelStarted = false;     // listeners dobara na lagein
 
 // ============================================================
 // UTILS
@@ -458,26 +478,30 @@ function loadData() {
 }
 
 // ============================================================
-// AUTH CHECK
+// AUTH CHECK (dono admin emails allowed)
 // ============================================================
 onAuthStateChanged(auth, (user) => {
     if (!user) {
         showToast('Not authenticated — redirecting to admin login...', 'warning');
         setTimeout(() => {
-            window.location.href = 'index.html';
+            window.location.href = MAIN_ADMIN_PAGE;
         }, 1500);
         return;
     }
 
-    // Verify admin
-    if (user.email && !user.email.includes('admin')) {
+    // Verify admin (sirf Rules wale 2 admin emails)
+    if (!isAdminEmail(user.email)) {
         showToast('Access denied — admin only', 'error');
         setTimeout(() => {
             signOut(auth);
-            window.location.href = 'index.html';
+            window.location.href = MAIN_ADMIN_PAGE;
         }, 2000);
         return;
     }
+
+    // Auth state dobara fire ho to listeners duplicate na hon
+    if (panelStarted) return;
+    panelStarted = true;
 
     loadData();
     setupEventListeners();
