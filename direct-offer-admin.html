@@ -207,7 +207,10 @@ const db = getDatabase(app);
 
 const CAMPAIGN_ID = "bumper_referral_offer_2026";
 const P = CAMPAIGN_ID;
-const ADMIN_EMAIL = "admin@rndstaking.com";   // rules me bhi yahi email admin hai
+
+// 🆕 Dono admin emails (Firebase Rules me bhi yahi 2 email admin hain)
+const ADMIN_EMAILS = ["admin@rndstaking.com", "randigital236@gmail.com"];
+const isAdminEmail = email => ADMIN_EMAILS.includes(String(email || "").trim().toLowerCase());
 
 let purchases = {};
 let withdrawals = {};
@@ -270,15 +273,16 @@ function showDenied(user, role, extra = "") {
       ${extra ? `<div class="text-warning mt-2">${esc(extra)}</div>` : ""}
     </div>
     <div class="small-note text-start mb-3">
-      Fix: Firebase Console → Realtime Database (rnd2-70080) → <span class="mono">users / ${esc(user.uid)} / role</span> = <span class="mono">admin</span>
-      set karein, ya <span class="mono">${esc(ADMIN_EMAIL)}</span> account se login karein.
+      Fix: In me se kisi admin email se login karein:
+      <span class="mono">${esc(ADMIN_EMAILS.join(" / "))}</span>
     </div>
     <button id="deniedLogout" class="btn btn-outline-light w-100">Logout &amp; login with admin</button>`);
   $("deniedLogout").addEventListener("click", () => signOut(auth));
 }
 
 async function checkAdmin(user) {
-  if ((user.email || "").toLowerCase() === ADMIN_EMAIL) return { ok: true, role: "admin (email)" };
+  // 🆕 Dono admin emails seedha allowed (Rules ke hisaab se)
+  if (isAdminEmail(user.email)) return { ok: true, role: "admin (email)" };
   const snap = await get(ref(db, `users/${user.uid}/role`));
   const role = snap.exists() ? String(snap.val()) : "";
   return { ok: role === "admin", role };
@@ -643,7 +647,7 @@ async function updateWithdrawalStatus(withdrawalId, newStatus) {
   } catch (e) {
     console.error(e);
     if (String(e.code || e.message).toUpperCase().includes("PERMISSION")) {
-      alert("❌ PERMISSION_DENIED\n\nYe account Firebase rules ke hisaab se admin nahi hai.\nusers/{uid}/role = admin set karein ya admin@rndstaking.com se login karein.");
+      alert("❌ PERMISSION_DENIED\n\nYe account Firebase rules ke hisaab se admin nahi hai.\n" + ADMIN_EMAILS.join(" ya ") + " se login karein.");
     } else {
       alert("❌ Error updating status: " + e.message);
     }
