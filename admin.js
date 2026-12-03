@@ -1,5 +1,13 @@
 // ============================================================
-// ADMIN.JS — v16 (2026 redesign) — RND Staking Admin Panel
+// ADMIN.JS — v17 — RND Staking Admin Panel
+// ------------------------------------------------------------
+// v17 (fix for the separate admin site, e.g. GitHub Pages /StakingAdmin):
+//   - NO imports from the main site any more (v16 imported rank-config.js,
+//     which is not on the admin site → 404 → the whole admin stopped).
+//   - Needs only: index admin.html (or index.html) + admin.css + admin.js.
+//   - All users are loaded ONCE automatically after login (not live), so
+//     pending withdrawals from users' records and "Recent transactions"
+//     show without pressing anything (switch in Settings).
 // ------------------------------------------------------------
 // WHAT CHANGED (vs v15):
 //   [COST]  No more live download of the WHOLE database on every admin
@@ -31,7 +39,24 @@ import {
     getDatabase, ref, get, update, set, onValue, runTransaction, query, orderByChild, orderByKey,
     equalTo, limitToLast, limitToFirst, endBefore
 } from "firebase/database";
-import { rankByBusiness } from "./rank-config.js?v=20261203";
+
+// Rank by Team Business (same table as the user site)
+const RANK_LEVELS = [
+    { rank: 'Member', minBusiness: 0, icon: '👤' },
+    { rank: 'Executive', minBusiness: 3000, icon: '📈' },
+    { rank: 'Senior Executive', minBusiness: 10000, icon: '⭐' },
+    { rank: 'Manager', minBusiness: 25000, icon: '👔' },
+    { rank: 'Senior Manager', minBusiness: 50000, icon: '🏆' },
+    { rank: 'Diamond', minBusiness: 100000, icon: '💎' }
+];
+function rankByBusiness(tb) {
+    const b = Number(tb) || 0;
+    let cur = RANK_LEVELS[0];
+    for (const l of RANK_LEVELS) if (b >= l.minBusiness) cur = l;
+    return cur;
+}
+const AUTOLOAD_KEY = 'rnd_admin_autoload';
+const autoLoadOn = () => { try { return localStorage.getItem(AUTOLOAD_KEY) !== 'off'; } catch { return true; } };
 
 const firebaseConfig = {
     apiKey: "AIzaSyAz-TLmOhiy-_vHHmIjW8gyIOqTR_PT9o0",
@@ -64,12 +89,15 @@ const S = {
     wdReady: false,
     wdFilter: 'pending',
     wdSearch: '',
-    legacyPending: [],        // pending withdrawals found only inside users (full report)
+    userPending: [],          // ALL pending withdrawals found inside users (full report)
     users: {},                // uid -> small profile cache
     deposits: null,           // array (usedTransactions)
     depFilter: 'all',
     depSearch: '',
     report: null,             // full report
+    txs: [],                  // recent transactions of all users (from report)
+    txFilter: 'all',
+    txSearch: '',
     repSearch: '',
     repPage: 0,
     rate: null,
@@ -92,6 +120,7 @@ const isHash = (h) => /^0x[a-fA-F0-9]{64}$/.test(String(h || ''));
 const KEY_SAFE = /^[A-Za-z0-9_-]{1,128}$/;
 const statusOf = (r) => String((r && r.status) || 'pending').toLowerCase();
 const wdUid = (r) => r.uid || r.userId || '';
+const wdAddr = (r) => String(r.walletAddress || r.wallet || r.address || r.toAddress || r.withdrawAddress || r.bep20Address || '');
 
 function toast(message, type = 'success') {
     const c = $('toastContainer');
@@ -292,6 +321,13 @@ async function syncWithdrawalAcrossLocations(withdrawalId, newStatus, remark, ex
     await Promise.all([syncPath('withdrawals'), syncPath('transactions')]);
 }
 
+// Update local copies right away (report data is not live)
+function markDone(rec, status) {
+    S.userPending = S.userPending.filter((r) => r.withdrawalId !== rec.withdrawalId);
+    for (const t of S.txs) if (t.type === 'withdrawal' && t.withdrawalId === rec.withdrawalId) t.status = status;
+    updateBadges();
+}
+
 async function doApprove(rec) {
     if (S.busy) return;
     const uid = wdUid(rec);
@@ -300,7 +336,7 @@ async function doApprove(rec) {
         title: 'Approve withdrawal',
         html: `<div class="dl-row"><span>User</span><b>${esc(uName(uid))}</b></div>
                <div class="dl-row"><span>Amount to pay</span><b class="c-green">${esc(pay.text)}</b></div>
-               <div class="dl-row col"><span>Address</span><code>${esc(rec.walletAddress || rec.wallet || '—')}</code></div>
+               <div class="dl-row col"><span>Address</span><code>${esc(wdAddr(rec) || '—')}</code></div>
                <p class="dl-note">Send the payment first, then paste the BscScan TX hash (optional, shown to admins).</p>`,
         input: { label: 'Payment TX hash (optional)', placeholder: '0x…' },
         okText: 'Approve'
@@ -314,6 +350,7 @@ async function doApprove(rec) {
         if (res === null) res = await updateWithdrawalStatusAtomic(uid, rec.withdrawalId, 'approved');
         if (res.success) {
             await syncWithdrawalAcrossLocations(rec.withdrawalId, 'approved', '', payHash ? { paymentTxHash: payHash } : {});
+            markDone(rec, 'approved');
             toast('Withdrawal approved');
         } else toast(res.error || 'Failed', 'error');
     } catch (e) { toast(e.message || 'Failed', 'error'); }
@@ -335,6 +372,7 @@ async function doReject(rec) {
         const res = await updateWithdrawalStatusAtomic(uid, rec.withdrawalId, 'rejected', r.value);
         if (res.success) {
             await syncWithdrawalAcrossLocations(rec.withdrawalId, 'rejected', r.value);
+            markDone(rec, 'rejected');
             toast(res.refund ? `Rejected — ${res.refund.amount} refunded to ${WALLET_LABEL[res.refund.wallet] || res.refund.wallet}` : 'Rejected (no refund: deduction not found)', res.refund ? 'success' : 'error');
         } else toast(res.error || 'Failed', 'error');
     } catch (e) { toast(e.message || 'Failed', 'error'); }
@@ -444,15 +482,21 @@ function payInfo(r) {
     return { cur, dp, hasFee, pay, req: num(r.requestedAmount ?? r.amount), text: `${fmtN(pay, dp)} ${cur}` };
 }
 
+// Pending withdrawals that exist in users' records but are NOT in the loaded withdrawals list
+function legacyPending() {
+    const ids = new Set([...S.wd.values()].map((r) => r.withdrawalId));
+    return S.userPending.filter((r) => !ids.has(r.withdrawalId));
+}
+
 function pendingStats() {
     let count = 0, usdt = 0, rnd = 0;
-    for (const r of S.wd.values()) {
+    for (const r of [...S.wd.values(), ...legacyPending()]) {
         if (statusOf(r) !== 'pending') continue;
         count++;
         const p = payInfo(r);
         if (p.cur === 'RND') rnd += p.pay; else usdt += p.pay;
     }
-    return { count: count + S.legacyPending.length, usdt, rnd };
+    return { count, usdt, rnd };
 }
 
 function updateBadges() {
@@ -489,13 +533,16 @@ async function loadDeposits() {
 // ============================================================
 // Full report (ONE download of all users, on request)
 // ============================================================
-async function loadFullReport() {
-    const ok = await dialog({
-        title: 'Load full report?',
-        html: '<p class="dl-note">This downloads ALL users once (can be large and uses Firebase data). Use it when you need totals, the full user list or a CSV export. It does not stay live.</p>',
-        okText: 'Load report'
-    });
-    if (!ok) return;
+async function loadFullReport(silent = false) {
+    if (S.report === 'loading') return;
+    if (!silent) {
+        const ok = await dialog({
+            title: 'Reload all data?',
+            html: '<p class="dl-note">Downloads ALL users once (not live): totals, user list, recent transactions and older pending withdrawals.</p>',
+            okText: 'Reload'
+        });
+        if (!ok) return;
+    }
     S.report = 'loading';
     renderTab();
     try {
@@ -503,8 +550,8 @@ async function loadFullReport() {
         const all = snap.val() || {};
         const t = { users: 0, banned: 0, depositWallet: 0, referralWallet: 0, swapWallet: 0, rndWallet: 0, lockedRND: 0, totalStake: 0, activePkgs: 0, pkgs: 0 };
         const rows = [];
-        const known = new Set([...S.wd.values()].map((r) => r.withdrawalId));
         const legacy = [];
+        const txs = [];
         for (const [uid, u] of Object.entries(all)) {
             if (!u || typeof u !== 'object' || u.role === 'admin') continue;
             t.users++;
@@ -519,7 +566,8 @@ async function loadFullReport() {
                 if (String(p.status || '').toLowerCase() === 'active') t.activePkgs++;
             }
             for (const [k, tx] of Object.entries(u.transactions || {})) {
-                if (tx && tx.type === 'withdrawal' && statusOf(tx) === 'pending' && tx.withdrawalId && !known.has(tx.withdrawalId)) {
+                if (tx && typeof tx === 'object') txs.push({ k, uid, ...tx });
+                if (tx && tx.type === 'withdrawal' && statusOf(tx) === 'pending' && tx.withdrawalId) {
                     legacy.push({ key: 'legacy_' + k, uid, legacy: true, ...tx });
                 }
             }
@@ -532,14 +580,17 @@ async function loadFullReport() {
             });
         }
         rows.sort((a, b) => b.createdAt - a.createdAt);
-        S.legacyPending = legacy;
+        S.userPending = legacy;
+        txs.sort((a, b) => num(b.timestamp) - num(a.timestamp));
+        S.txs = txs.slice(0, 2000);
         S.report = { at: Date.now(), totals: t, rows };
         S.repPage = 0;
         updateBadges();
-        if (legacy.length) toast(`${legacy.length} older pending withdrawal(s) found — see Withdrawals tab`, 'info');
+        const older = legacyPending().length;
+        if (older && S.wdReady) toast(`${older} older pending withdrawal(s) found — see Withdrawals`, 'info');
     } catch (e) {
         S.report = null;
-        toast('Report failed: ' + e.message, 'error');
+        toast('Could not load all users: ' + e.message, 'error');
     }
     renderTab();
 }
@@ -675,9 +726,10 @@ function renderTab() {
     else if (S.tab === 'deposits') root.innerHTML = viewDeposits();
     else if (S.tab === 'users') root.innerHTML = viewUsers();
     else if (S.tab === 'report') root.innerHTML = viewReport();
+    else if (S.tab === 'transactions') root.innerHTML = viewTransactions();
     else if (S.tab === 'settings') root.innerHTML = viewSettings();
     restoreInputs(keep);
-    $('adTitle').textContent = { overview: 'Overview', withdrawals: 'Withdrawals', deposits: 'Deposits', users: 'Users', report: 'Full Report', settings: 'Settings' }[S.tab];
+    $('adTitle').textContent = { overview: 'Overview', withdrawals: 'Withdrawals', deposits: 'Deposits', users: 'Users', report: 'Full Report', transactions: 'Recent Transactions', settings: 'Settings' }[S.tab];
 }
 
 // keep typed text / focus while live data re-renders
@@ -700,6 +752,7 @@ function stat(label, value, sub = '', cls = '') {
 function viewOverview() {
     const p = pendingStats();
     const latest = [...S.wd.values()].sort((a, b) => (a.key < b.key ? 1 : -1)).slice(0, 8);
+    const pendingList = [...legacyPending(), ...[...S.wd.values()].filter((r) => statusOf(r) === 'pending').sort((a, b) => (a.key < b.key ? 1 : -1))];
     const rep = S.report && S.report !== 'loading' ? S.report : null;
     return `
     <section class="ad-stats">
@@ -708,10 +761,15 @@ function viewOverview() {
         ${stat('Total users', rep ? rep.totals.users.toLocaleString() : '—', rep ? `Report ${esc(fmtTime(rep.at))}` : 'Load full report')}
         ${stat('Total stake', rep ? fmtUsd(rep.totals.totalStake) : '—', rep ? `${rep.totals.activePkgs} active packages` : '')}
     </section>
+    ${S.report === 'loading' ? '<div class="ad-loading-bar"><span class="spinner-border spinner-border-sm"></span> Loading all users (recent transactions, older pending withdrawals)…</div>' : ''}
+    ${pendingList.length ? `<section class="card-glass">
+        <div class="section-head"><h2><i class="bi bi-hourglass-split"></i>Pending withdrawals (${pendingList.length})</h2><button type="button" class="ad-link" data-tab-go="withdrawals">Open all</button></div>
+        <div class="ad-wd-list">${pendingList.slice(0, 5).map(wdCard).join('')}</div>
+    </section>` : ''}
     <section class="ad-grid2">
         <div class="card-glass">
-            <div class="section-head"><h2><i class="bi bi-arrow-up-circle"></i>Latest withdrawals</h2><button type="button" class="ad-link" data-tab-go="withdrawals">Open all</button></div>
-            ${latest.length ? latest.map((r) => `<div class="ad-mini"><div><b>${esc(uName(wdUid(r)))}</b><small>${esc(fmtTime(r.timestamp))}</small></div><div class="r"><b>${esc(payInfo(r).text)}</b>${badge(statusOf(r))}</div></div>`).join('') : `<div class="ad-empty">${S.wdReady ? 'No withdrawals yet' : '<span class="spinner-border spinner-border-sm"></span> Loading…'}</div>`}
+            <div class="section-head"><h2><i class="bi bi-clock-history"></i>Recent transactions</h2><button type="button" class="ad-link" data-tab-go="transactions">Open all</button></div>
+            ${S.txs.length ? S.txs.slice(0, 12).map(txMini).join('') : S.report === 'loading' ? '<div class="ad-empty"><span class="spinner-border spinner-border-sm"></span> Loading…</div>' : latest.length ? latest.map((r) => `<div class="ad-mini"><div><b>${esc(uName(wdUid(r)))}</b><small>Withdrawal · ${esc(fmtTime(r.timestamp))}</small></div><div class="r"><b>${esc(payInfo(r).text)}</b>${badge(statusOf(r))}</div></div>`).join('') : '<div class="ad-empty">No data yet. Press "Reload data".</div>'}
         </div>
         <div class="card-glass">
             <div class="section-head"><h2><i class="bi bi-lightning"></i>Quick actions</h2></div>
@@ -721,7 +779,7 @@ function viewOverview() {
                 <button type="button" class="ad-act" data-tab-go="report"><i class="bi bi-clipboard-data"></i><span>Full report</span></button>
                 <a class="ad-act" href="rank-reward-admin.html"><i class="bi bi-trophy"></i><span>Rank rewards</span></a>
                 <a class="ad-act" href="direct-offer-admin.html"><i class="bi bi-gift"></i><span>Direct offer</span></a>
-                <button type="button" class="ad-act" data-tab-go="settings"><i class="bi bi-gear"></i><span>RND rate</span></button>
+                <button type="button" class="ad-act" id="repLoadBtn2"><i class="bi bi-arrow-clockwise"></i><span>Reload data</span></button>
             </div>
             ${rep ? `<div class="ad-totals">
                 <div><span>Deposit wallets</span><b>${fmtUsd(rep.totals.depositWallet)}</b></div>
@@ -738,15 +796,15 @@ function viewOverview() {
 function viewWithdrawals() {
     const f = S.wdFilter;
     const q = S.wdSearch.toLowerCase();
-    let list = [...S.legacyPending, ...[...S.wd.values()].sort((a, b) => (a.key < b.key ? 1 : -1))];
+    let list = [...legacyPending(), ...[...S.wd.values()].sort((a, b) => (a.key < b.key ? 1 : -1))];
     if (f !== 'all') list = list.filter((r) => (f === 'done' ? ['approved', 'success', 'paid', 'completed'].includes(statusOf(r)) : statusOf(r) === f));
     if (q) list = list.filter((r) => {
         const u = S.users[wdUid(r)] || {};
-        return [wdUid(r), r.withdrawalId, r.walletAddress, r.wallet, u.name, u.email, u.username].join(' ').toLowerCase().includes(q);
+        return [wdUid(r), r.withdrawalId, wdAddr(r), u.name, u.email, u.username].join(' ').toLowerCase().includes(q);
     });
     const p = pendingStats();
     const counts = { pending: 0, done: 0, rejected: 0 };
-    for (const r of [...S.wd.values(), ...S.legacyPending]) {
+    for (const r of [...S.wd.values(), ...legacyPending()]) {
         const s = statusOf(r);
         if (s === 'pending') counts.pending++; else if (s === 'rejected') counts.rejected++; else counts.done++;
     }
@@ -754,7 +812,7 @@ function viewWithdrawals() {
     <section class="ad-stats">
         ${stat('Pending', p.count, `To pay ${fmtUsd(p.usdt)}${p.rnd ? ' + ' + fmtN(p.rnd, 4) + ' RND' : ''}`, p.count ? 'warn' : '')}
         ${stat('Loaded records', S.wd.size, 'newest first')}
-        ${stat('Older pending (report)', S.legacyPending.length, S.report ? 'from full report' : 'run Full report to check')}
+        ${stat('Older pending (report)', legacyPending().length, S.report ? 'from full report' : 'run Full report to check')}
     </section>
     <div class="card-glass">
         <div class="ad-toolbar">
@@ -773,7 +831,7 @@ function wdCard(r) {
     const u = S.users[uid] || {};
     const st = statusOf(r);
     const p = payInfo(r);
-    const addr = String(r.walletAddress || r.wallet || '');
+    const addr = wdAddr(r);
     const wallet = WALLET_LABEL[r.walletType || r.deductedFromWallet] || '';
     return `
     <article class="ad-wd ${st}">
@@ -803,6 +861,52 @@ function wdCard(r) {
             ${st === 'pending' && uid && r.withdrawalId ? `<span class="btns"><button type="button" class="btn-ok-ad" data-wd-approve="${esc(r.key)}"><i class="bi bi-check-lg"></i> Approve</button><button type="button" class="btn-danger-ad" data-wd-reject="${esc(r.key)}"><i class="bi bi-x-lg"></i> Reject</button></span>` : ''}
         </div>
     </article>`;
+}
+
+const TX_IN = ['deposit', 'daily_release', 'referral_commission', 'level_commission', 'direct_commission', 'admin_credit', 'transfer_received', 'rank_reward', 'bonus', 'referral_bonus'];
+const TX_ICON = { deposit: 'bi-arrow-down-circle', withdrawal: 'bi-arrow-up-circle', package: 'bi-box-seam', package_purchase: 'bi-box-seam', daily_release: 'bi-clock-history', referral_commission: 'bi-people', level_commission: 'bi-people', transfer_sent: 'bi-arrow-up-right', transfer_received: 'bi-arrow-down-left', swap: 'bi-arrow-left-right', admin_credit: 'bi-plus-circle', admin_debit: 'bi-dash-circle', rank_reward: 'bi-trophy' };
+function txAmount(t) {
+    const cur = String(t.currency || (t.type === 'daily_release' ? 'RND' : 'USDT')).toUpperCase();
+    const a = t.amount ?? t.amountIn ?? t.usdtAmount ?? t.amountOut;
+    return `${fmtN(a, cur === 'RND' ? 4 : 2)} ${cur}`;
+}
+function txMini(t) {
+    const inn = TX_IN.includes(t.type);
+    return `<div class="ad-mini"><div><b><button type="button" class="ad-name" data-open-user="${esc(t.uid)}">${esc(uName(t.uid))}</button></b><small>${esc(String(t.type || 'tx').replace(/_/g, ' '))} · ${esc(fmtTime(t.timestamp))}</small></div><div class="r"><b class="${inn ? 'amt-in' : 'amt-out'}">${inn ? '+' : '−'}${esc(txAmount(t))}</b>${badge(t.status || 'completed')}</div></div>`;
+}
+
+function viewTransactions() {
+    if (S.report === 'loading') return '<div class="card-glass ad-empty"><span class="spinner-border spinner-border-sm"></span> Loading all transactions…</div>';
+    if (!S.report) return `<div class="card-glass ad-center"><i class="bi bi-clock-history"></i><h3>Recent transactions</h3><p class="muted">Load all users once to see every user's latest transactions.</p><button type="button" class="btn-primary-custom" id="repLoadBtn"><i class="bi bi-download"></i> Load data</button></div>`;
+    const types = [...new Set(S.txs.map((t) => t.type).filter(Boolean))].sort();
+    const q = S.txSearch.toLowerCase();
+    let list = S.txs;
+    if (S.txFilter === 'pending') list = list.filter((t) => statusOf(t) === 'pending');
+    else if (S.txFilter !== 'all') list = list.filter((t) => t.type === S.txFilter);
+    if (q) list = list.filter((t) => { const u = S.users[t.uid] || {}; return [t.uid, u.name, u.email, t.type, t.description, t.txHash, t.withdrawalId].join(' ').toLowerCase().includes(q); });
+    const shown = list.slice(0, 200);
+    return `
+    <div class="card-glass">
+        <div class="ad-toolbar">
+            <select id="txFilter" class="form-control-custom" style="max-width:240px;height:44px">
+                <option value="all">All types</option><option value="pending">Only pending</option>
+                ${types.map((t) => `<option value="${esc(t)}" ${S.txFilter === t ? 'selected' : ''}>${esc(t.replace(/_/g, ' '))}</option>`).join('')}
+            </select>
+            <input type="search" id="txSearch" class="form-control-custom ad-search" placeholder="Search name, email, UID, type, hash…" value="${esc(S.txSearch)}">
+            <button type="button" class="btn-outline-custom" id="repLoadBtn"><i class="bi bi-arrow-clockwise"></i> Reload</button>
+        </div>
+        <p class="muted small">Data from ${esc(fmtTime(S.report.at))} (not live — press Reload for new). Showing ${shown.length} of ${list.length}.</p>
+        <div class="ad-table-wrap"><table class="ad-table">
+            <thead><tr><th>User</th><th>Type</th><th>Amount</th><th>Details</th><th>Time</th><th>Status</th></tr></thead>
+            <tbody>${shown.map((t) => { const inn = TX_IN.includes(t.type); return `<tr>
+                <td><button type="button" class="ad-name" data-open-user="${esc(t.uid)}">${esc(uName(t.uid))}</button><small>${esc((S.users[t.uid] || {}).email || '')}</small></td>
+                <td><span class="ad-tx-type"><i class="bi ${TX_ICON[t.type] || 'bi-circle'}"></i>${esc(String(t.type || '').replace(/_/g, ' '))}</span></td>
+                <td><b class="${inn ? 'amt-in' : 'amt-out'}">${inn ? '+' : '−'}${esc(txAmount(t))}</b></td>
+                <td class="small">${esc(String(t.description || t.remark || '').slice(0, 110))}</td>
+                <td class="small">${esc(fmtTime(t.timestamp))}</td>
+                <td>${badge(t.status || 'completed')}</td></tr>`; }).join('') || '<tr><td colspan="6" class="ad-empty">No transactions</td></tr>'}</tbody>
+        </table></div>
+    </div>`;
 }
 
 function viewDeposits() {
@@ -968,6 +1072,11 @@ function viewSettings() {
             <button type="submit" class="btn-primary-custom" id="rateBtn"><i class="bi bi-save"></i> Save rate</button>
             <p class="muted small">Current saved rate: <b>${S.rate ? '$' + esc(S.rate) : 'not set'}</b></p>
         </form>
+    </div>
+    <div class="card-glass ad-narrow">
+        <div class="section-head"><h2><i class="bi bi-cloud-download"></i>Data loading</h2></div>
+        <label class="ad-switch"><input type="checkbox" id="autoLoad" ${autoLoadOn() ? 'checked' : ''}> Load all users once after login (recent transactions, older pending withdrawals, totals)</label>
+        <p class="muted small" style="margin-top:8px">ON = same information as the old admin, loaded one time (not kept live). OFF = cheaper; press "Reload data" when needed.</p>
     </div>`;
 }
 
@@ -993,14 +1102,14 @@ document.addEventListener('click', (e) => {
     if (t.dataset.repPage) { S.repPage += Number(t.dataset.repPage); renderTab(); return; }
     if (t.dataset.wdApprove || t.dataset.wdReject) {
         const k = t.dataset.wdApprove || t.dataset.wdReject;
-        const rec = S.wd.get(k) || S.legacyPending.find((r) => r.key === k);
+        const rec = S.wd.get(k) || legacyPending().find((r) => r.key === k);
         if (!rec) return;
         if (t.dataset.wdApprove) doApprove(rec); else doReject(rec);
         return;
     }
     if (t.id === 'wdOlderBtn') return loadOlderWithdrawals();
     if (t.id === 'depLoadBtn') return loadDeposits();
-    if (t.id === 'repLoadBtn') return loadFullReport();
+    if (t.id === 'repLoadBtn' || t.id === 'repLoadBtn2') return loadFullReport();
     if (t.id === 'repCsvBtn') return exportCsv();
     if (t.id === 'banBtn') return toggleBan();
 });
@@ -1010,6 +1119,12 @@ document.addEventListener('input', (e) => {
     if (id === 'wdSearch') { S.wdSearch = e.target.value; renderTab(); }
     else if (id === 'depSearch') { S.depSearch = e.target.value; renderTab(); }
     else if (id === 'repSearch') { S.repSearch = e.target.value; S.repPage = 0; renderTab(); }
+    else if (id === 'txSearch') { S.txSearch = e.target.value; renderTab(); }
+});
+
+document.addEventListener('change', (e) => {
+    if (e.target.id === 'txFilter') { S.txFilter = e.target.value; renderTab(); }
+    else if (e.target.id === 'autoLoad') { try { localStorage.setItem(AUTOLOAD_KEY, e.target.checked ? 'on' : 'off'); } catch { /* ignore */ } toast(e.target.checked ? 'Auto-load ON' : 'Auto-load OFF'); }
 });
 
 document.addEventListener('submit', async (e) => {
@@ -1074,6 +1189,7 @@ onAuthStateChanged(auth, async (user) => {
         stopAll();
         S.wd.clear(); S.wdOldestKey = null; S.wdNoOlder = false; S.wdReady = false; wdFirstLoad = true;
         startWithdrawals();
+        if (autoLoadOn() && !S.report) loadFullReport(true);
         S.unsubs.push(onValue(ref(db, 'settings/rate'), (s) => { S.rate = s.val(); if (S.tab === 'overview') renderTab(); }));
         S.unsubs.push(onValue(ref(db, '.info/connected'), (s) => {
             const el = $('liveIndicator');
@@ -1090,7 +1206,7 @@ onAuthStateChanged(auth, async (user) => {
         $('adminPasswordInput').value = '';
         $('loginBtn').disabled = false;
         $('loginBtn').innerHTML = '<i class="bi bi-shield-lock"></i> Login';
-        Object.assign(S, { users: {}, deposits: null, report: null, user: null, legacyPending: [] });
+        Object.assign(S, { users: {}, deposits: null, report: null, user: null, userPending: [], txs: [] });
     }
 });
 
