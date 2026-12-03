@@ -121,7 +121,29 @@ function txCurrency(tx) {
 }
 function fmtAmount(amount, currency) {
     const n = Number(amount) || 0;
-    return String(currency).toUpperCase() === 'RND' ? `${n.toFixed(4)} RND` : `$${n.toFixed(2)}`;
+    return String(currency).toUpperCase() === 'RND' ? `${n.toFixed(4)} RND` : `${n.toFixed(2)} USDT`;
+}
+// Which wallet a transaction came from / went to (shown under the amount)
+function txWalletName(tx) {
+    if (!tx) return '';
+    const w = tx.deductedFromWallet || tx.walletType || tx.fromWallet || tx.sourceWallet || tx.toWallet || tx.wallet;
+    if (WALLET_LABELS[w]) return WALLET_LABELS[w];
+    switch (tx.type) {
+        case 'deposit': case 'rank_reward': return 'Deposit Wallet';
+        case 'referral_commission': case 'level_commission': case 'direct_commission': case 'team_commission': case 'referral_bonus': return 'Referral Wallet';
+        case 'daily_release': case 'pending_release': case 'package_completed': return 'RND Wallet';
+        case 'swap': return 'RND Wallet → Swap Wallet';
+        case 'withdrawal': return String(tx.currency || '').toUpperCase() === 'RND' ? 'RND Wallet' : '';
+        case 'package': case 'package_purchase': {
+            const parts = [];
+            if (Number(tx.depositWalletPaid) > 0) parts.push('Deposit');
+            if (Number(tx.referralWalletPaid) > 0) parts.push('Referral');
+            if (Number(tx.swapWalletPaid) > 0) parts.push('Swap');
+            if (parts.length) return parts.join(' + ') + ' Wallet';
+            return tx.paymentMethod ? String(tx.paymentMethod).replace(/_/g, ' + ') : '';
+        }
+        default: return '';
+    }
 }
 function txDisplayAmount(tx) {
     if (tx.type === 'swap') return fmtAmount(tx.amountOut ?? tx.amount, 'USDT');
@@ -831,6 +853,7 @@ function processTransactionForActivity(tx, user, uid, txId) {
         type, icon, title, desc, user, uid,
         amount: tx.type === 'swap' ? (tx.amountOut || 0) : (tx.amount || 0), amountType,
         currency: tx.type === 'swap' ? 'USDT' : txCurrency(tx),
+        walletName: txWalletName(tx),
         refId: tx.withdrawalId || txId,
         timestamp: tx.timestamp || Date.now(),
         status: tx.status || 'completed'
@@ -1279,7 +1302,7 @@ function renderDashboardTab() {
                                 <tr>
                                     <td><i class="bi ${getTypeIcon(item.type)}" style="color:${amountColor};"></i> ${escapeHtml(getTypeLabel(item.type))}</td>
                                     <td><strong>${escapeHtml(item.user?.name || 'Unknown')}</strong></td>
-                                    <td><strong style="color:${amountColor}">${sign}${escapeHtml(txDisplayAmount(item))}</strong>${item.refunded ? '<br><small style="color:#34d399;">↩ Refunded</small>' : ''}</td>
+                                    <td><strong style="color:${amountColor}">${sign}${escapeHtml(txDisplayAmount(item))}</strong>${txWalletName(item) ? `<br><small style="color:#60a5fa;">${escapeHtml(txWalletName(item))}</small>` : ''}${item.refunded ? `<br><small style="color:#34d399;">↩ Refunded${item.refundedToWallet ? ' to ' + escapeHtml(WALLET_LABELS[item.refundedToWallet] || item.refundedToWallet) : ''}</small>` : ''}</td>
                                     <td><span class="${statusClass}">${statusText}</span></td>
                                     <td style="font-size:0.8rem;color:#8899bb;">${escapeHtml(new Date(item.timestamp || 0).toLocaleString('en-IN'))}</td>
                                 </tr>
@@ -1320,7 +1343,7 @@ function renderActivityTab() {
 function renderActivityCard(a) {
     const statusBadge = getStatusBadge(a.status);
     const amountHtml = a.amount > 0
-        ? `<span class="activity-amount ${a.amountType || 'credit'}">${a.amountType === 'debit' ? '-' : '+'}${escapeHtml(fmtAmount(a.amount, a.currency || 'USDT'))}</span>` : '';
+        ? `<span class="activity-amount ${a.amountType || 'credit'}">${a.amountType === 'debit' ? '-' : '+'}${escapeHtml(fmtAmount(a.amount, a.currency || 'USDT'))}${a.walletName ? ' · ' + escapeHtml(a.walletName) : ''}</span>` : '';
     return `
         <div class="activity-card type-${escapeAttr(a.type)}">
             <div class="activity-icon type-${escapeAttr(a.type)}"><i class="bi ${escapeAttr(a.icon)}"></i></div>
