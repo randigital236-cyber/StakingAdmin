@@ -11,12 +11,17 @@
 // - Redirect when logged out now goes to the admin login page
 //   ("index admin.html"), not the public home page.
 // - Read-only: this page never writes to the database.
+//
+// v4 (6 Dec 2026): SELF-CONTAINED for the admin site on GitHub Pages.
+//   rank-config.js is not on that site, so the import failed and the page
+//   stayed on "Loading rank rewards...". The rank rules are copied below.
+//   NOTE: if you ever change a rank in rank-config.js (user site),
+//   change the same numbers in RANK_LEVELS below too.
 // ============================================================
 
 import { initializeApp } from "firebase/app";
 import { getAuth, onAuthStateChanged, signOut } from "firebase/auth";
 import { getDatabase, ref, get, query, orderByChild, equalTo, limitToFirst } from "firebase/database";
-import { RANK_LEVELS, calcPackageInvestment, rankStatus, STATE_LABELS } from "./rank-config.js?v=20261203";
 
 const firebaseConfig = {
     apiKey: "AIzaSyAz-TLmOhiy-_vHHmIjW8gyIOqTR_PT9o0",
@@ -31,6 +36,71 @@ const firebaseConfig = {
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getDatabase(app);
+
+// ============================================================
+// RANK CONFIG — same numbers as rank-config.js on the user site
+// ============================================================
+const RANK_LEVELS = [
+    { key: 'member',          rank: 'Member',           minBusiness: 0,      minPackage: 0,   reward: 0,    icon: '👤', order: 0 },
+    { key: 'executive',       rank: 'Executive',        minBusiness: 3000,   minPackage: 100, reward: 100,  icon: '📈', order: 1 },
+    { key: 'seniorExecutive', rank: 'Senior Executive', minBusiness: 10000,  minPackage: 100, reward: 200,  icon: '⭐', order: 2 },
+    { key: 'manager',         rank: 'Manager',          minBusiness: 25000,  minPackage: 150, reward: 500,  icon: '👔', order: 3 },
+    { key: 'seniorManager',   rank: 'Senior Manager',   minBusiness: 50000,  minPackage: 200, reward: 1000, icon: '🏆', order: 4 },
+    { key: 'diamond',         rank: 'Diamond',          minBusiness: 100000, minPackage: 250, reward: 2500, icon: '💎', order: 5 }
+];
+
+// Package statuses that count as a real, verified purchase
+const QUALIFYING_PACKAGE_STATUSES = ['active', 'completed'];
+
+// Sum of the user's own qualifying package purchases (each package counted once)
+function calcPackageInvestment(packages) {
+    let total = 0;
+    let count = 0;
+    for (const p of Object.values(packages || {})) {
+        if (!p || typeof p !== 'object') continue;
+        const status = String(p.status || '').toLowerCase();
+        if (!QUALIFYING_PACKAGE_STATUSES.includes(status)) continue;   // failed / refunded / cancelled not counted
+        if (p.refunded === true) continue;
+        const amt = Number(p.totalAmount ?? p.usdtAmount);
+        if (!Number.isFinite(amt) || amt <= 0) continue;
+        total += amt;
+        count++;
+    }
+    return { total: Math.round(total * 100) / 100, count };
+}
+
+// Rank title shown on dashboard = Team Business only (unchanged behaviour)
+function rankByBusiness(teamBusiness) {
+    const b = Number(teamBusiness) || 0;
+    let cur = RANK_LEVELS[0];
+    for (const l of RANK_LEVELS) if (b >= l.minBusiness) cur = l;
+    return cur;
+}
+
+// Full status of one rank for a user
+function rankStatus(level, teamBusiness, packageInvestment, completed) {
+    const tb = Number(teamBusiness) || 0;
+    const pi = Number(packageInvestment) || 0;
+    const businessOk = tb >= level.minBusiness;
+    const packageOk = pi >= level.minPackage;
+    const businessLeft = Math.max(0, level.minBusiness - tb);
+    const packageLeft = Math.max(0, Math.round((level.minPackage - pi) * 100) / 100);
+    let state;
+    if (completed) state = 'achieved';
+    else if (businessOk && packageOk) state = 'eligible';
+    else if (businessOk && !packageOk) state = 'package_pending';
+    else if (!businessOk && packageOk) state = 'business_pending';
+    else state = 'both_pending';
+    return { businessOk, packageOk, businessLeft, packageLeft, state };
+}
+
+const STATE_LABELS = {
+    achieved: 'Reward Credited',
+    eligible: 'Eligible for Reward',
+    package_pending: 'Package Requirement Pending',
+    business_pending: 'Team Business Pending',
+    both_pending: 'Business & Package Pending'
+};
 
 const ADMIN_EMAILS = ['admin@rndstaking.com', 'randigital236@gmail.com'];
 const MAIN_ADMIN_PAGE = encodeURI('index admin.html');
