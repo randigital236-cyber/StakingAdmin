@@ -1,23 +1,23 @@
 // ============================================================
-// RANK REWARD ADMIN — JavaScript (Read-Only)  [v2 - dual admin]
+// RANK REWARD ADMIN — v3 (2026 redesign, READ-ONLY)
 // ============================================================
-// ⚠️ STANDALONE FILE
-// ⚠️ Does NOT modify admin.js or admin-gss.js
-// ⚠️ Only READS from: users/*, rankRewards/*/*
-// ⚠️ NO writes, NO updates, NO deletes
-//
-// v2 change: Dono admin emails se access
-//   (admin@rndstaking.com + randigital236@gmail.com)
-//   Pehle sirf wahi email chalta tha jisme "admin" shabd ho.
+// - Uses the SAME rank config as the user page (rank-config.js):
+//   Team Business + minimum Package Investment.
+// - Firebase cost: the old page kept a LIVE listener on the whole
+//   "users" node (every user's full record). Now it reads only
+//   rankRewards + 3 small fields for each rewarded user.
+// - NEW: Eligibility checker — enter a User ID or email to see Team
+//   Business, Package Investment and the status of every rank.
+// - Redirect when logged out now goes to the admin login page
+//   ("index admin.html"), not the public home page.
+// - Read-only: this page never writes to the database.
 // ============================================================
 
 import { initializeApp } from "firebase/app";
 import { getAuth, onAuthStateChanged, signOut } from "firebase/auth";
-import { getDatabase, ref, get, onValue } from "firebase/database";
+import { getDatabase, ref, get, query, orderByChild, equalTo, limitToFirst } from "firebase/database";
+import { RANK_LEVELS, calcPackageInvestment, rankStatus, STATE_LABELS } from "./rank-config.js?v=20261203";
 
-// ============================================================
-// FIREBASE CONFIG (same as main admin)
-// ============================================================
 const firebaseConfig = {
     apiKey: "AIzaSyAz-TLmOhiy-_vHHmIjW8gyIOqTR_PT9o0",
     authDomain: "rnd2-70080.firebaseapp.com",
@@ -28,496 +28,272 @@ const firebaseConfig = {
     appId: "1:468625887938:web:5cb4ddbcf31b6fc0a4615b",
     measurementId: "G-ELVJD5NQKB"
 };
-
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getDatabase(app);
 
+const ADMIN_EMAILS = ['admin@rndstaking.com', 'randigital236@gmail.com'];
+const MAIN_ADMIN_PAGE = encodeURI('index admin.html');
+const PAGE_SIZE = 25;
+const TIMEZONE = 'Asia/Kolkata';
+const RANK_BY_KEY = Object.fromEntries(RANK_LEVELS.map((l) => [l.key, l]));
+
+let allClaims = [];
+let filtered = [];
+let shown = PAGE_SIZE;
+let started = false;
+
 // ============================================================
-// ADMIN ACCESS (Firebase Rules wale dono admin emails)
+// HELPERS
 // ============================================================
-const ADMIN_EMAILS = [
-    'admin@rndstaking.com',
-    'randigital236@gmail.com'
-];
-function isAdminEmail(email) {
-    return ADMIN_EMAILS.includes(String(email || '').trim().toLowerCase());
+const $ = (id) => document.getElementById(id);
+const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const money0 = (v) => '$' + num(v).toLocaleString('en-US', { maximumFractionDigits: 2 });
+function formatDate(ts) {
+    if (!ts) return 'N/A';
+    return new Intl.DateTimeFormat('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: TIMEZONE }).format(new Date(num(ts)));
 }
-
-// Main admin page ka naam (login yahin hota hai). Agar aapka main admin page
-// "admin.html" hai to sirf neeche ki line me 'admin.html' kar dein.
-const MAIN_ADMIN_PAGE = 'index.html';
-
-// ============================================================
-// RANK DEFINITIONS (matches user-side rank system)
-// ============================================================
-const RANK_LEVELS = [
-    { key: 'member', rank: 'Member', minBusiness: 0, reward: 0, icon: '👤', order: 0 },
-    { key: 'executive', rank: 'Executive', minBusiness: 3000, reward: 100, icon: '📈', order: 1 },
-    { key: 'seniorExecutive', rank: 'Senior Executive', minBusiness: 10000, reward: 200, icon: '⭐', order: 2 },
-    { key: 'manager', rank: 'Manager', minBusiness: 25000, reward: 500, icon: '👔', order: 3 },
-    { key: 'seniorManager', rank: 'Senior Manager', minBusiness: 50000, reward: 1000, icon: '🏆', order: 4 },
-    { key: 'diamond', rank: 'Diamond', minBusiness: 100000, reward: 2500, icon: '💎', order: 5 }
-];
-
-// Higher order = higher rank
-const RANK_HIERARCHY = {
-    'member': 0, 'executive': 1, 'seniorExecutive': 2,
-    'manager': 3, 'seniorManager': 4, 'diamond': 5};
-
-// ============================================================
-// GLOBAL STATE
-// ============================================================
-let allUsers = {};
-let allClaims = [];           // Flattened claims
-let filteredClaims = [];      // After search + filter
-let activeRankFilter = '';
-let searchQuery = '';
-let displayLimit = 50;        // Load more pagination
-let usersListenerOff = null;
-let rewardsListenerOff = null;
-let dataReady = false;
-let panelStarted = false;     // listeners dobara na lagein
-
-// ============================================================
-// UTILS
-// ============================================================
-function escapeHtml(text) {
-    if (text === null || text === undefined) return '';
-    const div = document.createElement('div');
-    div.textContent = String(text);
-    return div.innerHTML;
-}
-
-function formatCurrency(amount) {
-    const value = Number(amount);
-    return '$' + (Number.isFinite(value) ? value : 0).toFixed(2);
-}
-
-function formatDate(timestamp) {
-    if (!timestamp) return { main: '—', time: '' };
-    try {
-        const date = new Date(Number(timestamp));
-        if (isNaN(date.getTime())) return { main: '—', time: '' };
-        return {
-            main: date.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }),
-            time: date.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })
-        };
-    } catch (e) {
-        return { main: '—', time: '' };
-    }
-}
-
-function getRankInfo(rankKey) {
-    return RANK_LEVELS.find(r => r.key === rankKey) || RANK_LEVELS[0];
-}
-
 function showToast(message, type = 'success') {
-    const container = document.getElementById('toastContainer');
-    if (!container) return;
-    const toast = document.createElement('div');
-    toast.className = `toast-custom ${type}`;
-    const icon = type === 'success' ? 'bi-check-circle-fill' :
-                 type === 'error' ? 'bi-exclamation-triangle-fill' :
-                 'bi-info-circle-fill';
-    toast.innerHTML = `<i class="bi ${icon}"></i><span>${escapeHtml(message)}</span>`;
-    container.appendChild(toast);
-    setTimeout(() => {
-        toast.style.opacity = '0';
-        toast.style.transform = 'translateX(100%)';
-        setTimeout(() => toast.remove(), 300);
-    }, 4000);
+    const c = $('toastContainer');
+    if (!c) return;
+    const t = document.createElement('div');
+    t.className = `toast-custom ${type === 'success' ? 'success' : type === 'warning' ? 'warning' : 'error'}`;
+    const i = document.createElement('i');
+    i.className = 'bi ' + (type === 'success' ? 'bi-check-circle-fill text-success' : 'bi-exclamation-triangle-fill ' + (type === 'warning' ? 'text-warning' : 'text-danger'));
+    const m = document.createElement('span');
+    m.className = 'toast-msg';
+    m.textContent = message;
+    t.append(i, m);
+    c.appendChild(t);
+    setTimeout(() => { t.style.opacity = '0'; setTimeout(() => t.remove(), 300); }, 4500);
+}
+async function readSmall(path) {
+    const s = await get(ref(db, path));
+    return s.exists() ? s.val() : null;
+}
+async function runPool(items, limit, worker) {
+    const out = new Array(items.length);
+    let i = 0;
+    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+        while (i < items.length) { const idx = i++; out[idx] = await worker(items[idx]); }
+    }));
+    return out;
 }
 
 // ============================================================
-// BUILD CLAIMS LIST FROM DATA
+// LOAD CLAIMS (rankRewards + small user fields)
 // ============================================================
-function buildClaimsFromData(users, rankRewards) {
+async function loadData() {
+    $('loadingContainer').style.display = 'flex';
+    $('contentContainer').style.display = 'none';
+
+    const rr = (await readSmall('rankRewards')) || {};
+    const uids = Object.keys(rr);
+    const users = {};
+    await runPool(uids, 10, async (uid) => {
+        const [name, email, teamBusiness] = await Promise.all([
+            readSmall(`users/${uid}/name`), readSmall(`users/${uid}/email`), readSmall(`users/${uid}/teamBusiness`)
+        ]);
+        users[uid] = { name: name || 'Unknown', email: email || 'N/A', teamBusiness: num(teamBusiness) };
+    });
+
     const claims = [];
-    const seen = new Set();  // For deduplication
-
-    for (const uid in rankRewards) {
-        const userClaims = rankRewards[uid];
-        if (!userClaims || typeof userClaims !== 'object') continue;
-
-        const user = users[uid] || { name: 'Unknown', email: 'N/A', username: 'N/A', teamBusiness: 0 };
-
-        for (const rankKey in userClaims) {
-            const claim = userClaims[rankKey];
-            if (!claim || typeof claim !== 'object') continue;
-
-            // Only count completed claims
-            if (String(claim.status || '').toLowerCase() !== 'completed') continue;
-
-            const dedupKey = `${uid}::${rankKey}`;
-            if (seen.has(dedupKey)) continue;
-            seen.add(dedupKey);
-
-            const rankInfo = getRankInfo(rankKey);
-
+    for (const uid of uids) {
+        const list = rr[uid];
+        if (!list || typeof list !== 'object') continue;
+        for (const [key, c] of Object.entries(list)) {
+            if (!c || typeof c !== 'object' || String(c.status || '').toLowerCase() !== 'completed') continue;
+            const lvl = RANK_BY_KEY[key] || {};
+            const u = users[uid] || {};
             claims.push({
-                uid,
-                rankKey,
-                rank: claim.rank || rankInfo.rank,
-                icon: rankInfo.icon,
-                reward: Number(claim.rewardAmount) || rankInfo.reward || 0,
-                requiredBusiness: Number(claim.requiredBusiness) || rankInfo.minBusiness || 0,
-                teamBusinessAtReward: Number(claim.teamBusinessAtReward) || 0,
-                currentTeamBusiness: Number(user.teamBusiness) || 0,
-                creditedAt: claim.creditedAt || 0,
-                transactionId: claim.transactionId || claim.txId || '',
-                userName: user.name || 'Unknown',
-                userEmail: user.email || 'N/A',
-                userUsername: user.username || user.referralCode || 'N/A',
-                rankOrder: RANK_HIERARCHY[rankKey] || 0
+                uid, rankKey: key,
+                rank: c.rank || lvl.rank || key,
+                icon: lvl.icon || '🏆',
+                order: lvl.order || 0,
+                reward: num(c.rewardAmount) || lvl.reward || 0,
+                teamBusinessAtReward: num(c.teamBusinessAtReward),
+                packageAtReward: c.packageInvestmentAtReward,
+                currentTeamBusiness: u.teamBusiness,
+                creditedAt: num(c.creditedAt),
+                transactionId: c.transactionId || c.txId || '',
+                source: c.source || '',
+                userName: u.name, userEmail: u.email
             });
         }
     }
+    claims.sort((a, b) => (b.order - a.order) || (b.creditedAt - a.creditedAt));
+    allClaims = claims;
 
-    // Sort: highest rank first, then most recent
-    claims.sort((a, b) => {
-        if (b.rankOrder !== a.rankOrder) return b.rankOrder - a.rankOrder;
-        return (b.creditedAt || 0) - (a.creditedAt || 0);
-    });
-
-    return claims;
+    renderConfig();
+    renderSummary();
+    applyFilters();
+    $('loadingContainer').style.display = 'none';
+    $('contentContainer').style.display = 'block';
 }
 
 // ============================================================
-// RENDER SUMMARY
+// RENDER
 // ============================================================
-function renderSummary() {
-    // Total unique users who claimed
-    const uniqueUsers = new Set(allClaims.map(c => c.uid));
-    document.getElementById('totalUsers').textContent = uniqueUsers.size;
-
-    // Total reward
-    const totalReward = allClaims.reduce((sum, c) => sum + c.reward, 0);
-    document.getElementById('totalReward').textContent = formatCurrency(totalReward);
-
-    // Total claims
-    document.getElementById('totalClaims').textContent = allClaims.length;
-
-    // Highest rank
-    if (allClaims.length > 0) {
-        const highest = allClaims[0]; // Already sorted by rank order desc
-        document.getElementById('highestRank').textContent = highest.rank;
-        document.getElementById('highestRank').style.fontSize = '1.1rem';
-    } else {
-        document.getElementById('highestRank').textContent = '—';
-    }
-}
-
-// ============================================================
-// RENDER RANK BREAKDOWN
-// ============================================================
-function renderRankBreakdown() {
-    const grid = document.getElementById('rankBreakdownGrid');
-    const breakdown = {};
-
-    // Group claims by rank
-    for (const claim of allClaims) {
-        if (!breakdown[claim.rankKey]) {
-            breakdown[claim.rankKey] = { count: 0, value: 0, rankInfo: getRankInfo(claim.rankKey) };
-        }
-        breakdown[claim.rankKey].count++;
-        breakdown[claim.rankKey].value += claim.reward;
-    }
-
-    // Sort by rank order desc
-    const sortedRanks = Object.keys(breakdown).sort(
-        (a, b) => (RANK_HIERARCHY[b] || 0) - (RANK_HIERARCHY[a] || 0)
-    );
-
-    if (sortedRanks.length === 0) {
-        grid.innerHTML = `
-            <div style="grid-column: 1 / -1; text-align: center; padding: 30px 10px; color: #556688;">
-                <i class="bi bi-inbox" style="font-size: 2rem; display: block; margin-bottom: 10px; opacity: 0.5;"></i>
-                No claims yet
-            </div>
-        `;
-        return;
-    }
-
-    grid.innerHTML = sortedRanks.map(rankKey => {
-        const data = breakdown[rankKey];
-        const isActive = activeRankFilter === rankKey;
+function renderConfig() {
+    $('rankConfigGrid').innerHTML = RANK_LEVELS.filter((l) => l.reward > 0).map((l) => {
+        const count = allClaims.filter((c) => c.rankKey === l.key).length;
         return `
-            <div class="rank-card ${isActive ? 'active' : ''}" data-rank="${escapeHtml(rankKey)}" onclick="filterByRank('${escapeHtml(rankKey)}')">
-                <div class="rank-card-header">
-                    <div class="rank-card-icon">${data.rankInfo.icon}</div>
-                    <div class="rank-card-name">${escapeHtml(data.rankInfo.rank)}</div>
-                </div>
-                <div class="rank-card-stats">
-                    <div class="rank-card-count">
-                        ${data.count}<small>users</small>
-                    </div>
-                    <div class="rank-card-value">${formatCurrency(data.value)}</div>
-                </div>
-            </div>
-        `;
+          <button class="cfg-card" data-rank="${esc(l.key)}" type="button">
+            <div class="cfg-top"><span class="cfg-ico">${esc(l.icon)}</span><b>${esc(l.rank)}</b><span class="cfg-count">${count}</span></div>
+            <div class="cfg-row"><span>Team Business</span><b>${money0(l.minBusiness)}</b></div>
+            <div class="cfg-row"><span>Min. package</span><b>${money0(l.minPackage)}</b></div>
+            <div class="cfg-row"><span>Reward</span><b class="gold">${money0(l.reward)}</b></div>
+          </button>`;
     }).join('');
+    $('rankConfigGrid').querySelectorAll('.cfg-card').forEach((b) => b.addEventListener('click', () => {
+        $('rankFilter').value = b.dataset.rank;
+        applyFilters();
+        $('claimsCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }));
+    $('rankFilter').innerHTML = '<option value="">All ranks</option>' +
+        RANK_LEVELS.filter((l) => l.reward > 0).map((l) => `<option value="${esc(l.key)}">${esc(l.icon)} ${esc(l.rank)}</option>`).join('');
 }
 
-// ============================================================
-// FILTER LOGIC
-// ============================================================
+function renderSummary() {
+    const usersSet = new Set(allClaims.map((c) => c.uid));
+    const total = allClaims.reduce((s, c) => s + c.reward, 0);
+    const highest = allClaims.reduce((h, c) => (!h || c.order > h.order ? c : h), null);
+    $('totalUsers').textContent = String(usersSet.size);
+    $('totalReward').textContent = money0(total);
+    $('totalClaims').textContent = String(allClaims.length);
+    $('highestRank').textContent = highest ? `${highest.icon} ${highest.rank}` : '—';
+}
+
 function applyFilters() {
-    const q = searchQuery.trim().toLowerCase();
-
-    filteredClaims = allClaims.filter(claim => {
-        // Rank filter
-        if (activeRankFilter && claim.rankKey !== activeRankFilter) return false;
-
-        // Search filter
-        if (q) {
-            const haystack = [
-                claim.userName,
-                claim.userUsername,
-                claim.userEmail,
-                claim.transactionId,
-                claim.rank
-            ].join(' ').toLowerCase();
-            if (!haystack.includes(q)) return false;
-        }
-
-        return true;
-    });
-
+    const q = String($('searchInput').value || '').trim().toLowerCase();
+    const rk = $('rankFilter').value;
+    filtered = allClaims.filter((c) => (!rk || c.rankKey === rk) &&
+        (!q || c.userName.toLowerCase().includes(q) || c.userEmail.toLowerCase().includes(q) || c.uid.toLowerCase().includes(q)));
+    shown = PAGE_SIZE;
     renderTable();
 }
 
-// ============================================================
-// RENDER TABLE
-// ============================================================
 function renderTable() {
-    const tbody = document.getElementById('claimsTableBody');
-    const emptyState = document.getElementById('emptyState');
-    const loadMoreWrap = document.getElementById('loadMoreWrap');
-    const badge = document.getElementById('totalCountBadge');
+    const rows = filtered.slice(0, shown);
+    $('totalCountBadge').textContent = String(filtered.length);
+    $('emptyState').style.display = filtered.length ? 'none' : 'block';
+    $('claimsList').innerHTML = rows.map((c, i) => `
+      <div class="claim-row">
+        <div class="cr-num">${i + 1}</div>
+        <div class="cr-user">
+          <b>${esc(c.userName)}</b>
+          <span>${esc(c.userEmail)}</span>
+          <span class="mono" title="${esc(c.uid)}">${esc(c.uid)}</span>
+        </div>
+        <div class="cr-rank"><span class="rank-pill">${esc(c.icon)} ${esc(c.rank)}</span></div>
+        <div class="cr-amt">${money0(c.reward)}<small>reward</small></div>
+        <div class="cr-tb">${money0(c.teamBusinessAtReward)}<small>business at reward • now ${money0(c.currentTeamBusiness)}</small>
+          ${c.packageAtReward !== undefined ? `<small>package at reward ${money0(c.packageAtReward)}</small>` : '<small>old rule (no package check)</small>'}</div>
+        <div class="cr-date">${esc(formatDate(c.creditedAt))}<small class="mono">${esc(c.transactionId)}</small></div>
+      </div>`).join('');
+    const more = filtered.length - rows.length;
+    $('loadMoreWrap').style.display = more > 0 ? 'flex' : 'none';
+    $('loadMoreBtn').textContent = `Load more (${more} remaining)`;
+}
 
-    badge.textContent = filteredClaims.length;
-
-    if (filteredClaims.length === 0) {
-        tbody.innerHTML = '';
-        document.getElementById('claimsTable').style.display = 'none';
-        emptyState.style.display = 'block';
-        loadMoreWrap.style.display = 'none';
-        return;
+// ============================================================
+// ELIGIBILITY CHECKER (read-only)
+// ============================================================
+async function findUid(input) {
+    const v = String(input || '').trim();
+    if (!v) return null;
+    if (v.includes('@')) {
+        const s = await get(query(ref(db, 'users'), orderByChild('email'), equalTo(v.toLowerCase()), limitToFirst(1)));
+        if (s.exists()) return Object.keys(s.val())[0];
+        const s2 = await get(query(ref(db, 'users'), orderByChild('email'), equalTo(v), limitToFirst(1)));
+        return s2.exists() ? Object.keys(s2.val())[0] : null;
     }
+    if (/[.#$\[\]\/]/.test(v)) return null;
+    const [a, b] = await Promise.all([readSmall(`users/${v}/uid`), readSmall(`users/${v}/name`)]);
+    return (a !== null || b !== null) ? v : null;
+}
 
-    document.getElementById('claimsTable').style.display = 'table';
-    emptyState.style.display = 'none';
-
-    const visible = filteredClaims.slice(0, displayLimit);
-
-    tbody.innerHTML = visible.map((claim, index) => {
-        const date = formatDate(claim.creditedAt);
-        const rankInfo = getRankInfo(claim.rankKey);
-        const initial = (claim.userName || 'U').charAt(0).toUpperCase();
-
-        return `
-            <tr>
-                <td style="color: #556688; font-weight: 600;">${index + 1}</td>
-                <td>
-                    <div class="user-cell">
-                        <div class="user-avatar">${escapeHtml(initial)}</div>
-                        <div class="user-info">
-                            <div class="name">${escapeHtml(claim.userName)}</div>
-                            <div class="meta">@${escapeHtml(claim.userUsername)}</div>
-                            <div class="meta">${escapeHtml(claim.userEmail)}</div>
-                        </div>
-                    </div>
-                </td>
-                <td>
-                    <span class="rank-badge ${escapeHtml(claim.rankKey)}">
-                        ${rankInfo.icon} ${escapeHtml(claim.rank)}
-                    </span>
-                </td>
-                <td>
-                    <div class="amount-cell">
-                        ${formatCurrency(claim.reward)}
-                        <span class="currency">USDT</span>
-                    </div>
-                </td>
-                <td>
-                    <div class="business-cell">${formatCurrency(claim.currentTeamBusiness)}</div>
-                </td>
-                <td>
-                    <div class="date-cell">
-                        <div class="date-main">${escapeHtml(date.main)}</div>
-                        <div class="date-time">${escapeHtml(date.time)}</div>
-                    </div>
-                </td>
-                <td>
-                    ${claim.transactionId
-                        ? `<span class="tx-id" title="${escapeHtml(claim.transactionId)}">${escapeHtml(claim.transactionId)}</span>`
-                        : '<span style="color: #556688;">—</span>'
-                    }
-                </td>
-            </tr>
-        `;
-    }).join('');
-
-    // Load more
-    if (filteredClaims.length > displayLimit) {
-        loadMoreWrap.style.display = 'block';
-        const remaining = filteredClaims.length - displayLimit;
-        document.getElementById('loadMoreBtn').innerHTML = `
-            <i class="bi bi-arrow-down-circle"></i> Load More (${remaining} remaining)
-        `;
-    } else {
-        loadMoreWrap.style.display = 'none';
+async function checkUser() {
+    const out = $('checkResult');
+    const btn = $('checkBtn');
+    btn.disabled = true;
+    out.innerHTML = '<div class="muted-line"><span class="spinner-border spinner-border-sm"></span> Checking...</div>';
+    try {
+        const uid = await findUid($('checkInput').value);
+        if (!uid) { out.innerHTML = '<div class="muted-line">No user found for this ID / email.</div>'; return; }
+        const [name, email, tb, pkgs, rr] = await Promise.all([
+            readSmall(`users/${uid}/name`), readSmall(`users/${uid}/email`), readSmall(`users/${uid}/teamBusiness`),
+            readSmall(`users/${uid}/packages`), readSmall(`rankRewards/${uid}`)
+        ]);
+        const inv = calcPackageInvestment(pkgs || {});
+        const rewards = rr || {};
+        out.innerHTML = `
+          <div class="chk-head">
+            <div><b>${esc(name || 'Unknown')}</b><span>${esc(email || 'N/A')}</span><span class="mono">${esc(uid)}</span></div>
+            <div class="chk-stats"><div><small>Team Business</small><b>${money0(tb)}</b></div><div><small>Package Investment</small><b>${money0(inv.total)}</b><small>${inv.count} package(s)</small></div></div>
+          </div>
+          <div class="chk-list">
+            ${RANK_LEVELS.filter((l) => l.reward > 0).map((l) => {
+                const done = !!(rewards[l.key] && rewards[l.key].status === 'completed');
+                const st = rankStatus(l, tb, inv.total, done);
+                return `
+                  <div class="chk-row">
+                    <span class="chk-rank">${esc(l.icon)} ${esc(l.rank)}</span>
+                    <span class="chk-cond ${st.businessOk ? 'ok' : 'no'}">Business ${money0(Math.min(num(tb), l.minBusiness))}/${money0(l.minBusiness)}</span>
+                    <span class="chk-cond ${st.packageOk ? 'ok' : 'no'}">Package ${money0(Math.min(inv.total, l.minPackage))}/${money0(l.minPackage)}</span>
+                    <span class="st-pill st-${st.state}">${esc(STATE_LABELS[st.state])}</span>
+                  </div>`;
+            }).join('')}
+          </div>
+          <p class="muted-line">Eligible rewards are credited automatically when the user opens the Rank Reward page.</p>`;
+    } catch (err) {
+        console.error(err);
+        out.innerHTML = `<div class="muted-line" style="color:var(--rnd-red)">Error: ${esc(err.message || err)}</div>`;
+    } finally {
+        btn.disabled = false;
     }
 }
 
 // ============================================================
-// EVENT HANDLERS
+// EVENTS + AUTH
 // ============================================================
-window.filterByRank = function(rankKey) {
-    if (activeRankFilter === rankKey) {
-        activeRankFilter = '';
-    } else {
-        activeRankFilter = rankKey;
-    }
-    document.getElementById('rankFilter').value = activeRankFilter;
-    displayLimit = 50;
-    renderRankBreakdown();
-    applyFilters();
-};
-
-function setupEventListeners() {
-    // Search input
-    document.getElementById('searchInput').addEventListener('input', (e) => {
-        searchQuery = e.target.value;
-        displayLimit = 50;
-        applyFilters();
-    });
-
-    // Rank filter dropdown
-    document.getElementById('rankFilter').addEventListener('change', (e) => {
-        activeRankFilter = e.target.value;
-        displayLimit = 50;
-        renderRankBreakdown();
-        applyFilters();
-    });
-
-    // Reset button
-    document.getElementById('resetBtn').addEventListener('click', () => {
-        searchQuery = '';
-        activeRankFilter = '';
-        displayLimit = 50;
-        document.getElementById('searchInput').value = '';
-        document.getElementById('rankFilter').value = '';
-        renderRankBreakdown();
-        applyFilters();
-    });
-
-    // Load more
-    document.getElementById('loadMoreBtn').addEventListener('click', () => {
-        displayLimit += 50;
-        renderTable();
-    });
+function setupEvents() {
+    let t = null;
+    $('searchInput').addEventListener('input', () => { clearTimeout(t); t = setTimeout(applyFilters, 200); });
+    $('rankFilter').addEventListener('change', applyFilters);
+    $('resetBtn').addEventListener('click', () => { $('searchInput').value = ''; $('rankFilter').value = ''; applyFilters(); });
+    $('loadMoreBtn').addEventListener('click', () => { shown += PAGE_SIZE; renderTable(); });
+    $('refreshBtn').addEventListener('click', () => loadData().catch((e) => showToast('Load failed: ' + e.message, 'error')));
+    $('checkBtn').addEventListener('click', checkUser);
+    $('checkInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); checkUser(); } });
+    $('logoutBtn').addEventListener('click', async () => { try { await signOut(auth); } catch (_) { /* ignore */ } window.location.href = MAIN_ADMIN_PAGE; });
 }
 
-// ============================================================
-// MAIN LOADING
-// ============================================================
-function loadData() {
-    let usersLoaded = false;
-    let rewardsLoaded = false;
-
-    const checkReady = () => {
-        if (usersLoaded && rewardsLoaded) {
-            dataReady = true;
-            allClaims = buildClaimsFromData(allUsers, window.__rankRewardsCache || {});
-            document.getElementById('loadingContainer').style.display = 'none';
-            document.getElementById('contentContainer').style.display = 'block';
-
-            renderSummary();
-            renderRankBreakdown();
-            applyFilters();
-        }
-    };
-
-    // Users listener
-    usersListenerOff = onValue(ref(db, 'users'), (snapshot) => {
-        allUsers = snapshot.exists() ? snapshot.val() : {};
-        usersLoaded = true;
-        if (dataReady) {
-            // Refresh if already loaded
-            allClaims = buildClaimsFromData(allUsers, window.__rankRewardsCache || {});
-            renderSummary();
-            renderRankBreakdown();
-            applyFilters();
-        } else {
-            checkReady();
-        }
-    }, (error) => {
-        console.error('Users load error:', error);
-        showToast('Failed to load users: ' + error.message, 'error');
-    });
-
-    // Rank rewards listener
-    rewardsListenerOff = onValue(ref(db, 'rankRewards'), (snapshot) => {
-        window.__rankRewardsCache = snapshot.exists() ? snapshot.val() : {};
-        rewardsLoaded = true;
-        if (dataReady) {
-            // Refresh if already loaded
-            allClaims = buildClaimsFromData(allUsers, window.__rankRewardsCache);
-            renderSummary();
-            renderRankBreakdown();
-            applyFilters();
-        } else {
-            checkReady();
-        }
-    }, (error) => {
-        console.error('Rank rewards load error:', error);
-        showToast('Failed to load rank rewards: ' + error.message, 'error');
-    });
-}
-
-// ============================================================
-// AUTH CHECK (dono admin emails allowed)
-// ============================================================
-onAuthStateChanged(auth, (user) => {
+onAuthStateChanged(auth, async (user) => {
     if (!user) {
-        showToast('Not authenticated — redirecting to admin login...', 'warning');
-        setTimeout(() => {
-            window.location.href = MAIN_ADMIN_PAGE;
-        }, 1500);
+        showToast('Not logged in — opening admin login...', 'warning');
+        setTimeout(() => { window.location.href = MAIN_ADMIN_PAGE; }, 1500);
         return;
     }
-
-    // Verify admin (sirf Rules wale 2 admin emails)
-    if (!isAdminEmail(user.email)) {
+    let isAdmin = ADMIN_EMAILS.includes(String(user.email || '').trim().toLowerCase());
+    if (!isAdmin) {
+        try { isAdmin = (await readSmall(`users/${user.uid}/role`)) === 'admin'; } catch (_) { isAdmin = false; }
+    }
+    if (!isAdmin) {
         showToast('Access denied — admin only', 'error');
-        setTimeout(() => {
-            signOut(auth);
-            window.location.href = MAIN_ADMIN_PAGE;
-        }, 2000);
+        setTimeout(async () => { try { await signOut(auth); } catch (_) { /* ignore */ } window.location.href = MAIN_ADMIN_PAGE; }, 2000);
         return;
     }
-
-    // Auth state dobara fire ho to listeners duplicate na hon
-    if (panelStarted) return;
-    panelStarted = true;
-
-    loadData();
-    setupEventListeners();
+    if (started) return;
+    started = true;
+    if ($('adminEmail')) $('adminEmail').textContent = user.email || '';
+    setupEvents();
+    try {
+        await loadData();
+    } catch (err) {
+        console.error('Load error:', err);
+        started = false;
+        $('loadingContainer').innerHTML = `<div class="state-box"><i class="bi bi-exclamation-triangle" style="color:var(--rnd-red)"></i><h4>Could not load</h4><p>${esc(err.message || err)}</p><button class="btn-primary-custom" onclick="location.reload()">Retry</button></div>`;
+    }
 });
-
-// ============================================================
-// CLEANUP
-// ============================================================
-window.addEventListener('beforeunload', () => {
-    if (usersListenerOff) { try { usersListenerOff(); } catch (e) {} }
-    if (rewardsListenerOff) { try { rewardsListenerOff(); } catch (e) {} }
-});
-
-// ============================================================
-// BOOT LOG
-// ============================================================
-console.log('%c🏆 Rank Reward Admin — Read Only', 'color: #fbbf24; font-size: 14px; font-weight: bold;');
-console.log('%c📊 Reading from: users/*, rankRewards/*/*', 'color: #8899bb; font-size: 11px;');
-console.log('%c🔒 No write operations — display only', 'color: #2ecc71; font-size: 11px;');
