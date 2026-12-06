@@ -61,11 +61,12 @@ body { margin: 0; background: var(--bg); color: #edf3ff; min-height: 100vh; }
 <div id="mainContent" style="display: none;">
   <nav class="navbar navbar-custom py-3">
     <div class="container-fluid px-3 d-flex justify-content-between gap-3 flex-wrap">
-      <a class="navbar-brand text-white fw-bold text-decoration-none" href="index.html">
+      <a class="navbar-brand text-white fw-bold text-decoration-none" href="index%20admin.html">
         <i class="bi bi-arrow-left me-2"></i>Main Admin
       </a>
       <div class="fw-bold text-success">
-        <i class="bi bi-gift me-2"></i>Bumper Referral Offer Admin
+        <i class="bi bi-gift me-2"></i><span id="campaignTitle">Offer Admin</span>
+        <select id="campaignSelect" class="form-select form-select-sm d-inline-block ms-2" style="width:auto;max-width:260px;" aria-label="Choose offer"></select>
       </div>
       <div class="d-flex align-items-center gap-2 flex-wrap">
         <span id="adminEmail" class="small-note"></span>
@@ -205,8 +206,27 @@ const app = getApps().length ? getApps()[0] : initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getDatabase(app);
 
-const CAMPAIGN_ID = "bumper_referral_offer_2026";
+// ------------------------------------------------------------
+// v6 patch (2026-12-03): offer list (keep the same ids as in direct-offer.js).
+// Choose an offer from the top dropdown, or open ?c=<offer id>.
+// Also: "Main Admin" link now opens index admin.html (was index.html).
+// Everything else (approve / reject / paid flow) is unchanged.
+// ------------------------------------------------------------
+const CAMPAIGNS = [
+  { id: "bumper_referral_offer_2026", name: "Bumper Referral Offer 2026" }
+];
+const urlC = new URLSearchParams(location.search).get("c");
+const CAMPAIGN = CAMPAIGNS.find(c => c.id === urlC) || CAMPAIGNS[0];
+const CAMPAIGN_ID = CAMPAIGN.id;
 const P = CAMPAIGN_ID;
+document.title = CAMPAIGN.name + " — Admin Panel";
+document.getElementById("campaignTitle").textContent = CAMPAIGN.name + " Admin";
+(function fillCampaignSelect() {
+  const sel = document.getElementById("campaignSelect");
+  sel.innerHTML = CAMPAIGNS.map(c => `<option value="${c.id}"${c.id === CAMPAIGN_ID ? " selected" : ""}>${c.name.replace(/[<>&"]/g, "")}</option>`).join("");
+  sel.hidden = CAMPAIGNS.length < 2;
+  sel.addEventListener("change", () => { location.search = "?c=" + encodeURIComponent(sel.value); });
+})();
 
 // 🆕 Dono admin emails (Firebase Rules me bhi yahi 2 email admin hain)
 const ADMIN_EMAILS = ["admin@rndstaking.com", "randigital236@gmail.com"];
