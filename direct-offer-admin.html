@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Bumper Referral Offer — Admin Panel</title>
+<title>Direct Offer — Admin Panel</title>
 <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
 <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -87,9 +87,33 @@ body { margin: 0; background: var(--bg); color: #edf3ff; min-height: 100vh; }
   <main class="wrap">
     <div id="pageError" class="alert alert-warning error-box"></div>
     <div class="small-note mb-3">
-      Campaign: <strong>Bumper Referral Offer 2026</strong> · Live Firebase data ·
+      Campaign: <strong id="campaignName">—</strong> · Live Firebase data ·
       Claims tabhi dikhte hain jab referrer ne offer page kholkar sync kiya ho.
     </div>
+
+    <!-- Offer Settings (v7) -->
+    <section class="panel">
+      <div class="section-title d-flex justify-content-between align-items-center flex-wrap gap-2">
+        <span><i class="bi bi-sliders text-success me-2"></i>Offer Settings</span>
+        <span id="activeBadge" class="badge bg-secondary">—</span>
+      </div>
+      <div class="row g-2">
+        <div class="col-md-4"><label class="small-note">Offer name</label><input id="cfgName" class="form-control" maxlength="60"></div>
+        <div class="col-md-3"><label class="small-note">Top title (website)</label><input id="cfgTitle" class="form-control" maxlength="40"></div>
+        <div class="col-6 col-md-2"><label class="small-note">Reward % of package</label><input id="cfgPercent" type="number" min="0.1" max="100" step="0.1" class="form-control"></div>
+        <div class="col-6 col-md-3"><label class="small-note">Min. withdrawal ($)</label><input id="cfgMinW" type="number" min="1" step="1" class="form-control"></div>
+        <div class="col-md-4"><label class="small-note">Start (India time)</label><input id="cfgStart" type="datetime-local" class="form-control"></div>
+        <div class="col-md-4"><label class="small-note">End (India time)</label><input id="cfgEnd" type="datetime-local" class="form-control"></div>
+        <div class="col-md-4"><label class="small-note">Withdrawal opens (India time)</label><input id="cfgWFrom" type="datetime-local" class="form-control"></div>
+      </div>
+      <div class="d-flex flex-wrap gap-3 align-items-center mt-3">
+        <label class="small"><input id="cfgWOpen" type="checkbox" class="form-check-input me-1"> Withdrawal allowed (from the date above)</label>
+        <label class="small"><input id="cfgActive" type="checkbox" class="form-check-input me-1"> Show this offer on the website</label>
+        <button id="cfgSave" class="btn btn-success btn-sm"><i class="bi bi-save me-1"></i>Save settings</button>
+        <button id="cfgNew" class="btn btn-outline-info btn-sm"><i class="bi bi-plus-circle me-1"></i>New offer</button>
+      </div>
+      <div class="small-note mt-2">Reward = this % of every package bought by a user's <b>direct</b> referrals between Start and End. Firebase Rules read these same settings, so no rule change is needed for a new offer.</div>
+    </section>
 
     <!-- Stats Row -->
     <div class="row g-3 mb-3">
@@ -207,26 +231,140 @@ const auth = getAuth(app);
 const db = getDatabase(app);
 
 // ------------------------------------------------------------
-// v6 patch (2026-12-03): offer list (keep the same ids as in direct-offer.js).
-// Choose an offer from the top dropdown, or open ?c=<offer id>.
-// Also: "Main Admin" link now opens index admin.html (was index.html).
-// Everything else (approve / reject / paid flow) is unchanged.
+// v7 (2026-12-06): OFFER SETTINGS IN FIREBASE (no code / rules change per offer)
+//   direct_offer/active         = id of the offer shown on the website
+//   direct_offer/list/{id}      = offer name
+//   direct_offer/{id}/config    = { name, title, percent, start, end,
+//                                   withdrawFrom, withdrawOpen, minWithdraw }
+//   direct_offer/{id}/…         = purchases, user_claims, rewards,
+//                                 withdrawals, user_withdrawals, transactions
+// First open: if the Christmas Offer 2026 is not set up yet, it is created
+// automatically (10%, 15–25 Dec, withdrawal from 26 Dec) and shown on site.
+// Approve / reject / paid flow is unchanged from v6.
 // ------------------------------------------------------------
-const CAMPAIGNS = [
-  { id: "bumper_referral_offer_2026", name: "Bumper Referral Offer 2026" }
-];
+const OFFER_ROOT = "direct_offer";
+const DEFAULT_OFFER = {
+  id: "christmas_2026",
+  config: {
+    name: "Christmas Offer 2026", title: "🎄 Christmas Offer", percent: 10, minWithdraw: 1,
+    start: Date.parse("2026-12-15T00:00:00+05:30"),
+    end: Date.parse("2026-12-25T23:59:59.999+05:30"),
+    withdrawFrom: Date.parse("2026-12-26T00:00:00+05:30"),
+    withdrawOpen: true
+  }
+};
+let CAMPAIGN = { id: DEFAULT_OFFER.id, name: DEFAULT_OFFER.config.name };
+let CAMPAIGN_ID = CAMPAIGN.id;
+let P = `${OFFER_ROOT}/${CAMPAIGN_ID}`;
+let activeId = null;
+let cfgCache = {};
 const urlC = new URLSearchParams(location.search).get("c");
-const CAMPAIGN = CAMPAIGNS.find(c => c.id === urlC) || CAMPAIGNS[0];
-const CAMPAIGN_ID = CAMPAIGN.id;
-const P = CAMPAIGN_ID;
-document.title = CAMPAIGN.name + " — Admin Panel";
-document.getElementById("campaignTitle").textContent = CAMPAIGN.name + " Admin";
-(function fillCampaignSelect() {
-  const sel = document.getElementById("campaignSelect");
-  sel.innerHTML = CAMPAIGNS.map(c => `<option value="${c.id}"${c.id === CAMPAIGN_ID ? " selected" : ""}>${c.name.replace(/[<>&"]/g, "")}</option>`).join("");
-  sel.hidden = CAMPAIGNS.length < 2;
-  sel.addEventListener("change", () => { location.search = "?c=" + encodeURIComponent(sel.value); });
-})();
+const ID_RE = /^[a-z0-9_]{3,40}$/;
+
+// datetime-local (India time) <-> ms
+function toLocalInput(ms) {
+  if (!ms) return "";
+  const d = new Date(Number(ms) + 330 * 60000);
+  return d.toISOString().slice(0, 16);
+}
+function fromLocalInput(v) {
+  if (!v) return NaN;
+  return Date.parse(v + ":00+05:30");
+}
+
+async function initOffers() {
+  const [activeSnap, listSnap, defSnap] = await Promise.all([
+    get(ref(db, `${OFFER_ROOT}/active`)), get(ref(db, `${OFFER_ROOT}/list`)), get(ref(db, `${OFFER_ROOT}/${DEFAULT_OFFER.id}/config`))
+  ]);
+  activeId = activeSnap.val();
+  let list = listSnap.val() || {};
+  if (!defSnap.exists()) {
+    // First time: create the Christmas Offer automatically
+    const upd = {
+      [`${OFFER_ROOT}/${DEFAULT_OFFER.id}/config`]: DEFAULT_OFFER.config,
+      [`${OFFER_ROOT}/list/${DEFAULT_OFFER.id}`]: DEFAULT_OFFER.config.name
+    };
+    if (!activeId) upd[`${OFFER_ROOT}/active`] = DEFAULT_OFFER.id;
+    await update(ref(db), upd);
+    if (!activeId) activeId = DEFAULT_OFFER.id;
+    list = { ...list, [DEFAULT_OFFER.id]: DEFAULT_OFFER.config.name };
+  }
+  const ids = Object.keys(list).filter(id => ID_RE.test(id));
+  const pick = (urlC && ids.includes(urlC)) ? urlC : (activeId && ids.includes(activeId) ? activeId : (ids[ids.length - 1] || DEFAULT_OFFER.id));
+  CAMPAIGN_ID = pick;
+  CAMPAIGN = { id: pick, name: String(list[pick] || pick) };
+  P = `${OFFER_ROOT}/${pick}`;
+  document.title = CAMPAIGN.name + " — Admin Panel";
+  $("campaignTitle").textContent = CAMPAIGN.name + " Admin";
+  $("campaignName").textContent = CAMPAIGN.name;
+  const sel = $("campaignSelect");
+  sel.innerHTML = ids.map(id => `<option value="${esc(id)}"${id === pick ? " selected" : ""}>${esc(list[id] || id)}${id === activeId ? " (live)" : ""}</option>`).join("");
+  sel.hidden = ids.length < 2;
+  sel.onchange = () => { location.search = "?c=" + encodeURIComponent(sel.value); };
+  await loadSettings();
+}
+
+async function loadSettings() {
+  const cfg = (await get(ref(db, `${P}/config`))).val() || {};
+  cfgCache = cfg;
+  $("cfgName").value = cfg.name || CAMPAIGN.name;
+  $("cfgTitle").value = cfg.title || "";
+  $("cfgPercent").value = cfg.percent ?? 10;
+  $("cfgMinW").value = cfg.minWithdraw ?? 1;
+  $("cfgStart").value = toLocalInput(cfg.start);
+  $("cfgEnd").value = toLocalInput(cfg.end);
+  $("cfgWFrom").value = toLocalInput(cfg.withdrawFrom);
+  $("cfgWOpen").checked = cfg.withdrawOpen !== false;
+  $("cfgActive").checked = activeId === CAMPAIGN_ID;
+  $("activeBadge").className = "badge " + (activeId === CAMPAIGN_ID ? "bg-success" : "bg-secondary");
+  $("activeBadge").textContent = activeId === CAMPAIGN_ID ? "Live on website" : "Not shown on website";
+}
+
+async function saveSettings() {
+  const cfg = {
+    name: $("cfgName").value.trim() || CAMPAIGN.name,
+    title: $("cfgTitle").value.trim(),
+    percent: Number($("cfgPercent").value),
+    minWithdraw: Math.max(1, Number($("cfgMinW").value) || 1),
+    start: fromLocalInput($("cfgStart").value),
+    end: fromLocalInput($("cfgEnd").value) + 59999,          // include the whole last minute
+    withdrawFrom: fromLocalInput($("cfgWFrom").value),
+    withdrawOpen: $("cfgWOpen").checked
+  };
+  if (!(cfg.percent > 0 && cfg.percent <= 100)) return alert("Reward % must be between 0.1 and 100.");
+  if (!(cfg.start > 0) || !(cfg.end > cfg.start)) return alert("Please set Start and End (End after Start).");
+  if (!(cfg.withdrawFrom > 0)) return alert("Please set the withdrawal date.");
+  const upd = { [`${P}/config`]: cfg, [`${OFFER_ROOT}/list/${CAMPAIGN_ID}`]: cfg.name };
+  const show = $("cfgActive").checked;
+  if (show) upd[`${OFFER_ROOT}/active`] = CAMPAIGN_ID;
+  else if (activeId === CAMPAIGN_ID) upd[`${OFFER_ROOT}/active`] = "none";   // "none" = no offer on the website
+  if (cfgCache.percent && cfgCache.percent !== cfg.percent && Object.keys(purchases).length &&
+      !confirm("Some purchases are already recorded with the old %. Change the % anyway?")) return;
+  try {
+    await update(ref(db), upd);
+    activeId = show ? CAMPAIGN_ID : (activeId === CAMPAIGN_ID ? "none" : activeId);
+    CAMPAIGN.name = cfg.name;
+    $("campaignTitle").textContent = cfg.name + " Admin";
+    $("campaignName").textContent = cfg.name;
+    await loadSettings();
+    alert("Saved ✔");
+  } catch (e) { alert("Save failed: " + (e.code || e.message)); }
+}
+
+async function newOffer() {
+  const name = (prompt("New offer name (e.g. New Year Offer 2027):") || "").trim();
+  if (!name) return;
+  let id = name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40);
+  if (!ID_RE.test(id)) id = "offer_" + Date.now();
+  const exists = (await get(ref(db, `${OFFER_ROOT}/list/${id}`))).exists();
+  if (exists) return alert("An offer with this name already exists.");
+  const startMs = Date.now() + 86400000, endMs = startMs + 7 * 86400000;
+  await update(ref(db), {
+    [`${OFFER_ROOT}/${id}/config`]: { name, title: name, percent: 10, minWithdraw: 1, start: startMs, end: endMs, withdrawFrom: endMs + 1, withdrawOpen: true },
+    [`${OFFER_ROOT}/list/${id}`]: name
+  });
+  location.search = "?c=" + encodeURIComponent(id);
+}
 
 // 🆕 Dono admin emails (Firebase Rules me bhi yahi 2 email admin hain)
 const ADMIN_EMAILS = ["admin@rndstaking.com", "randigital236@gmail.com"];
@@ -319,6 +457,7 @@ onAuthStateChanged(auth, async (user) => {
     $("authScreen").style.display = "none";
     $("mainContent").style.display = "block";
     $("adminEmail").textContent = user.email || user.uid;
+    await initOffers();
     startListeners();
   } catch (err) {
     showDenied(user, "", "Role check failed: " + err.message);
@@ -326,6 +465,8 @@ onAuthStateChanged(auth, async (user) => {
 });
 
 $("logoutBtn")?.addEventListener("click", () => signOut(auth));
+$("cfgSave")?.addEventListener("click", () => saveSettings());
+$("cfgNew")?.addEventListener("click", () => newOffer().catch(e => alert("Could not create: " + (e.code || e.message))));
 
 // ============================================================
 // LISTENERS  (sirf campaign ka data; poora `users` node NAHI)
@@ -413,8 +554,9 @@ function earningsByReferrer() {
   for (const p of purchaseRows()) {
     const uid = String(p.directReferrerUid);
     const reward = Number(p.rewardAmount) || 0;
-    if (!groups[uid]) groups[uid] = { uid, total: 0, packages: 0, tierBreakdown: {} };
+    if (!groups[uid]) groups[uid] = { uid, total: 0, packages: 0, business: 0, tierBreakdown: {} };
     groups[uid].total += reward;
+    groups[uid].business += Number(p.packageAmount) || 0;
     groups[uid].packages++;
     const tk = String(p.tierKey || "—");
     groups[uid].tierBreakdown[tk] = (groups[uid].tierBreakdown[tk] || 0) + 1;
@@ -477,13 +619,13 @@ function renderEarnings(groups) {
 
   $("earningsBody").innerHTML = filtered.length ? filtered.map(g => {
     const user = getUser(g.uid);
-    const tiers = Object.entries(g.tierBreakdown).map(([k, v]) => `<span class="badge badge-soft me-1">$${esc(k)}: ${v}</span>`).join("");
+    const tiers = Object.entries(g.tierBreakdown).map(([k, v]) => `<span class="badge badge-soft me-1">${k === "pct" ? esc((cfgCache.percent || "") + "%") : "$" + esc(k)}: ${v}</span>`).join("");
     return `
       <tr>
         <td><strong>${esc(displayName(g.uid))}</strong><div class="muted">${esc(user.email || "")}</div></td>
         <td>${esc(user.username || "—")}</td>
         <td class="mono">${esc(g.uid)}</td>
-        <td><span class="badge bg-secondary">${g.packages}</span> <div class="mt-1">${tiers}</div></td>
+        <td><span class="badge bg-secondary">${g.packages}</span> <div class="mt-1">${tiers}</div><div class="muted mt-1">Direct business ${money(g.business)}</div></td>
         <td class="text-success fw-bold fs-6">${money(g.total)}</td>
       </tr>`;
   }).join("") : `<tr><td colspan="5" class="text-center muted py-4">No matching users found.</td></tr>`;
