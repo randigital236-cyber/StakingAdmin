@@ -18,6 +18,24 @@
 //           Package Purchase, Transfer.
 //   [FIX]   RND adjustments are saved with currency RND (v15 saved USDT).
 //   Refund / approve / adjust logic is otherwise unchanged from v15.
+//   v19 (8 Dec 2026): ⚡ AUTO PAY tab — hot wallet address + USDT/RND/BNB
+//           balances (Cloud Function adminHotWallet, key stays on the server),
+//           Auto Pay ON/OFF, per-user daily auto limit (default 50 USDT /
+//           50 RND), company daily cap, RND / Referral / Swap withdrawal
+//           open/closed, closed message → settings/withdrawal.
+//           Withdrawals tab: "⚡ Auto paying" (processing — no buttons, so it
+//           can never be paid twice), "⚡ Auto paid", and why a small one
+//           went to the admin. Nothing else changed.
+//   v18 (7 Dec 2026): ✉️ EMAIL CHANGE tab — admin can change a user's LOGIN
+//           email (lost phone / closed email) through the Cloud Function
+//           adminChangeEmail (server, Admin SDK). Optional: log the user out
+//           on all devices + make a "set new password" link. Every change is
+//           logged in admin/emailChanges. Nothing else changed.
+//   v17 (5 Dec 2026): 💸 ONE-CLICK PAY for withdrawals — admin pays USDT /
+//           RND (BEP-20, BSC) from his own MetaMask / Trust Wallet with one
+//           click; tx hash saved; approved automatically after the BSC
+//           receipt; locked so it can never be paid twice. Users never
+//           connect a wallet. Old Approve / Reject buttons unchanged.
 // ============================================================
 // (v15 notes below)
 // ============================================================
@@ -38,7 +56,8 @@
 
 import { initializeApp } from "firebase/app";
 import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged } from "firebase/auth";
-import { getDatabase, ref, get, update, set, onValue, remove, runTransaction, push, query, orderByChild, equalTo } from "firebase/database";
+import { getDatabase, ref, get, update, set, onValue, remove, runTransaction, push, query, orderByChild, equalTo, limitToLast } from "firebase/database";
+import { getFunctions, httpsCallable } from "firebase/functions";
 
 // 🔥 FIREBASE CONFIG (rnd2-70080)
 const firebaseConfig = {
@@ -55,6 +74,7 @@ const firebaseConfig = {
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getDatabase(app);
+const functions = getFunctions(app, 'asia-southeast1');
 
 // 🔥 DONO ADMIN EMAILS (Rules me jo 2 admin hain wahi yahan)
 const ADMIN_EMAILS = [
@@ -94,6 +114,8 @@ let previousSnapshot = {
 
 // 🔥 LOCAL VARIABLES FOR MOBILE FRIENDLY SELECTION
 let mobileAdjustUser = null;
+// ✉️ Email change tool state (v18)
+let emailTool = { uid: null, busy: false, result: null, error: '', logs: null, logsLoading: false };
 let adjustSearchTimeout = null;
 let topSearchTimeout = null;
 
@@ -366,7 +388,7 @@ async function writeAuditLog(record) {
 //  - Agar tx me deducted === false likha ho to refund nahi hota
 //  - Dobara refund kabhi nahi hota (refunded flag + pending-only check)
 // ============================================================
-async function updateWithdrawalStatusAtomic(uid, withdrawalId, newStatus, remark = '') {
+async function updateWithdrawalStatusAtomic(uid, withdrawalId, newStatus, remark = '', extra = null) {
     if (!uid || !withdrawalId) {
         return { success: false, error: 'Missing uid or withdrawalId' };
     }
@@ -439,6 +461,7 @@ async function updateWithdrawalStatusAtomic(uid, withdrawalId, newStatus, remark
                 }
             }
 
+            if (newStatus === 'approved' && extra && typeof extra === 'object') Object.assign(targetTx, extra);
             targetTx.processedAt = now;
             targetTx.processedBy = 'admin';
             targetTx.isFinalized = true;
@@ -451,7 +474,7 @@ async function updateWithdrawalStatusAtomic(uid, withdrawalId, newStatus, remark
         if (result.committed) {
             finalResult = { success: true, refund: refundInfo };
             writeAuditLog({ type: 'withdrawal_' + newStatus, uid, withdrawalId, status: newStatus, remark: remark || '', refund: refundInfo || null, timestamp: now });
-            await syncWithdrawalAcrossLocations(withdrawalId, newStatus, remark);
+            await syncWithdrawalAcrossLocations(withdrawalId, newStatus, remark, newStatus === 'approved' ? extra : null);
         } else {
             const snap = await get(userRef);
             if (snap.exists()) {
@@ -484,7 +507,7 @@ async function updateWithdrawalStatusAtomic(uid, withdrawalId, newStatus, remark
 }
 
 // Status ko baaki locations me sync (sirf jo Rules me allowed hain: withdrawals, transactions)
-async function syncWithdrawalAcrossLocations(withdrawalId, newStatus, remark) {
+async function syncWithdrawalAcrossLocations(withdrawalId, newStatus, remark, extra = null) {
     const now = Date.now();
 
     const syncPath = async (path) => {
@@ -498,7 +521,8 @@ async function syncWithdrawalAcrossLocations(withdrawalId, newStatus, remark) {
                 jobs.push(update(ref(db, path + '/' + key), {
                     status: newStatus,
                     updatedAt: now,
-                    remark: remark || data[key].remark || ''
+                    remark: remark || data[key].remark || '',
+                    ...(extra && extra.payTxHash ? { payTxHash: extra.payTxHash, paidAmount: extra.paidAmount, paidToken: extra.paidToken, paidAt: extra.paidAt } : {})
                 }));
             }
             await Promise.all(jobs);
@@ -1175,6 +1199,12 @@ function renderDashboard() {
                         </a>
                     </li>
                     <li class="nav-item">
+                        <a class="nav-link ${currentTab === 'autopay' ? 'active' : ''}" onclick="switchTab('autopay')">
+                            <i class="bi bi-lightning-charge"></i> Auto Pay
+                            <span class="tab-count-badge" style="background:${apSettings().autoPay ? 'rgba(46,204,113,0.2);color:#2ecc71' : 'rgba(148,163,184,0.15);color:#94a3b8'};">${apSettings().autoPay ? 'ON' : 'OFF'}</span>
+                        </a>
+                    </li>
+                    <li class="nav-item">
                         <a class="nav-link ${currentTab === 'deposits' ? 'active' : ''}" onclick="switchTab('deposits')">
                             <i class="bi bi-arrow-down-circle"></i> Deposits
                             ${pendingCounts.pendingDeposits > 0 ? `<span class="tab-count-badge pending">${pendingCounts.pendingDeposits}</span>` : ''}
@@ -1188,6 +1218,11 @@ function renderDashboard() {
                     <li class="nav-item">
                         <a class="nav-link ${currentTab === 'packages' ? 'active' : ''}" onclick="switchTab('packages')">
                             <i class="bi bi-box-seam"></i> Packages (${allPackages.length})
+                        </a>
+                    </li>
+                    <li class="nav-item">
+                        <a class="nav-link ${currentTab === 'email' ? 'active' : ''}" onclick="switchTab('email')">
+                            <i class="bi bi-envelope-at"></i> Email Change
                         </a>
                     </li>
                     <li class="nav-item">
@@ -1206,6 +1241,8 @@ function renderDashboard() {
                 ${currentTab === 'users' ? renderUsersTab() : ''}
                 ${currentTab === 'packages' ? renderPackagesTab() : ''}
                 ${currentTab === 'settings' ? renderSettingsTab() : ''}
+                ${currentTab === 'email' ? renderEmailTab() : ''}
+                ${currentTab === 'autopay' ? renderAutoPayTab() : ''}
             </div>
         </div>
     `;
@@ -1378,6 +1415,221 @@ window.clearActivityFeed = function() {
 };
 
 // ============================================================
+// 💸 ONE-CLICK PAY (v17) — admin pays a withdrawal from his own
+// MetaMask / Trust Wallet on BSC (BEP-20). Users never connect a wallet.
+// ------------------------------------------------------------
+// 1. Checks: pending, valid 0x address, amount > 0, BSC network,
+//    token balance + BNB for gas in the admin wallet.
+// 2. LOCK in Firebase (admin/withdrawalPayments/{withdrawalId}) BEFORE
+//    sending, so a double click / second admin / second tab can NEVER
+//    send the same withdrawal twice.
+// 3. Sends token.transfer(userAddress, AMOUNT TO PAY) — admin confirms
+//    in his wallet. The transaction hash is saved at once.
+// 4. Waits for the BSC receipt. Success → withdrawal is APPROVED with
+//    payTxHash (same atomic approve as before). Failed → lock is cleared,
+//    nothing approved, admin can try again.
+// 5. If the page was closed after sending, the next click on Pay only
+//    CHECKS the saved hash (never sends again).
+// Amount paid = "AMOUNT TO PAY" (net after fee), rounded DOWN to
+// 2 decimals (USDT) / 4 decimals (RND) — exactly what the table shows.
+// ============================================================
+const BSC_CHAIN_ID = '0x38';
+const PAY_TOKENS = {
+    USDT: { address: '0x55d398326f99059fF775485246999027B3197955', dp: 2 }, // BSC-USD (BEP-20)
+    RND:  { address: '0xcF1FbF18bE9202865bcf88E6349B9D207F75942d', dp: 4 }  // RND (BEP-20)
+};
+const BSCSCAN_TX = 'https://bscscan.com/tx/';
+const payInProgress = new Set();
+const tokenDecimalsCache = {};
+
+const isEvmAddress = (a) => /^0x[0-9a-fA-F]{40}$/.test(String(a || '').trim());
+const hexPad = (hex) => hex.replace(/^0x/, '').padStart(64, '0');
+
+// "12.3456" → BigInt units (no floating point)
+function toUnits(amountStr, decimals) {
+    const [i, f = ''] = String(amountStr).split('.');
+    const frac = (f + '0'.repeat(decimals)).slice(0, decimals);
+    return BigInt(i || '0') * (10n ** BigInt(decimals)) + BigInt(frac || '0');
+}
+function fromUnits(units, decimals, dp) {
+    const base = 10n ** BigInt(decimals);
+    const whole = units / base;
+    const frac = (units % base).toString().padStart(decimals, '0').slice(0, dp);
+    return `${whole}${dp ? '.' + frac : ''}`;
+}
+function payAmountString(tx, dp) {
+    const n = Number((tx.netAmount !== undefined && tx.netAmount !== null && tx.netAmount !== '') ? tx.netAmount : tx.amount) || 0;
+    const p = 10 ** dp;
+    return (Math.floor(n * p + 1e-6) / p).toFixed(dp);
+}
+
+async function eth(method, params = []) {
+    return window.ethereum.request({ method, params });
+}
+async function ensureBsc() {
+    const chain = await eth('eth_chainId');
+    if (String(chain).toLowerCase() === BSC_CHAIN_ID) return;
+    try {
+        await eth('wallet_switchEthereumChain', [{ chainId: BSC_CHAIN_ID }]);
+    } catch (err) {
+        if (err && err.code === 4902) {
+            await eth('wallet_addEthereumChain', [{
+                chainId: BSC_CHAIN_ID, chainName: 'BNB Smart Chain',
+                nativeCurrency: { name: 'BNB', symbol: 'BNB', decimals: 18 },
+                rpcUrls: ['https://bsc-dataseed.binance.org/'], blockExplorerUrls: ['https://bscscan.com/']
+            }]);
+        } else throw err;
+    }
+    const after = await eth('eth_chainId');
+    if (String(after).toLowerCase() !== BSC_CHAIN_ID) throw new Error('Please switch your wallet to BNB Smart Chain (BSC).');
+}
+async function tokenDecimals(token) {
+    if (tokenDecimalsCache[token] !== undefined) return tokenDecimalsCache[token];
+    const res = await eth('eth_call', [{ to: token, data: '0x313ce567' }, 'latest']);
+    const d = Number(BigInt(res));
+    if (!(d >= 0 && d <= 36)) throw new Error('Could not read token decimals');
+    tokenDecimalsCache[token] = d;
+    return d;
+}
+async function tokenBalance(token, owner) {
+    const res = await eth('eth_call', [{ to: token, data: '0x70a08231' + hexPad(owner.toLowerCase()) }, 'latest']);
+    return BigInt(res && res !== '0x' ? res : '0x0');
+}
+async function waitReceipt(hash, maxMs = 180000) {
+    const start = Date.now();
+    while (Date.now() - start < maxMs) {
+        const r = await eth('eth_getTransactionReceipt', [hash]).catch(() => null);
+        if (r && r.status) return r;
+        await new Promise((res) => setTimeout(res, 3000));
+    }
+    return null; // still pending
+}
+
+function setPayButtons(withdrawalId, busy, label) {
+    document.querySelectorAll(`button[data-pay-wid="${CSS.escape(withdrawalId)}"]`).forEach((b) => {
+        b.disabled = busy;
+        b.innerHTML = busy ? `<span class="spinner-border spinner-border-sm"></span> ${escapeHtml(label || 'Paying…')}` : '<i class="bi bi-send-fill"></i> Pay';
+    });
+}
+
+async function finishPaid(uid, withdrawalId, lockRef, info, receipt) {
+    const extra = {
+        payTxHash: info.txHash, paidFrom: info.from, paidTo: info.to, paidToken: info.token,
+        paidAmount: info.amount, paidAt: Date.now(), paidVia: 'one_click_pay',
+        paidBlock: receipt && receipt.blockNumber ? Number(BigInt(receipt.blockNumber)) : null
+    };
+    const result = await updateWithdrawalStatusAtomic(uid, withdrawalId, 'approved', '', extra);
+    await update(lockRef, { status: 'confirmed', confirmedAt: Date.now(), approved: !!result.success });
+    if (result.success) {
+        showToast(`✅ Paid ${info.amount} ${info.token} & approved. TX ${info.txHash.slice(0, 12)}…`, 'success');
+    } else {
+        showToast(`⚠️ Payment confirmed on BSC (TX ${info.txHash.slice(0, 12)}…) but approve said: ${result.error}. Do NOT pay again.`, 'warning');
+    }
+    setTimeout(renderDashboard, 500);
+}
+
+window.payWithdrawal = async function (uid, withdrawalId) {
+    if (payInProgress.has(withdrawalId)) return;
+    const tx = allTransactions.find(t => t.uid === uid && t.type === 'withdrawal' && t.withdrawalId === withdrawalId);
+    if (!tx) { showToast('❌ Withdrawal not found. Refresh the page.', 'error'); return; }
+    if (String(tx.status || 'pending').toLowerCase() !== 'pending') { showToast('Already processed.', 'warning'); return; }
+
+    const cur = txCurrency(tx);
+    const tokenInfo = PAY_TOKENS[cur];
+    if (!tokenInfo) { showToast(`❌ One-Click Pay supports USDT and RND only (this is ${cur}).`, 'error'); return; }
+    const to = String(tx.walletAddress || tx.wallet || tx.address || tx.toAddress || '').trim();
+    if (!isEvmAddress(to)) { showToast('❌ User address is not a valid BEP-20 address. Pay manually or reject.', 'error'); return; }
+    if (to.toLowerCase() === tokenInfo.address.toLowerCase()) { showToast('❌ Address is the token contract itself. Reject this withdrawal.', 'error'); return; }
+    const amountStr = payAmountString(tx, tokenInfo.dp);
+    if (!(Number(amountStr) > 0)) { showToast('❌ Amount to pay is zero.', 'error'); return; }
+    if (!window.ethereum) {
+        showToast('❌ No wallet found. Open the admin panel in MetaMask / Trust Wallet browser (or Chrome with MetaMask).', 'error');
+        return;
+    }
+
+    payInProgress.add(withdrawalId);
+    setPayButtons(withdrawalId, true, 'Checking…');
+    const lockRef = ref(db, `admin/withdrawalPayments/${withdrawalId}`);
+    let lockedByMe = false;
+    let sentHash = null;
+    try {
+        // ---- earlier attempt? (page closed after sending) → only CHECK, never send again
+        const prev = (await get(lockRef)).val();
+        if (prev && !prev.txHash && prev.status === 'sending') {
+            const again = confirm(`⚠️ An earlier Pay attempt (${prev.by || 'admin'}, ${new Date(Number(prev.at || 0)).toLocaleString('en-IN')}) did not save a transaction hash.\n\nOpen your wallet's Activity and check that NO ${prev.amount || ''} ${prev.token || ''} was sent to ${prev.to || 'this address'}.\n\nPress OK only if nothing was sent.`);
+            if (!again) return;
+            if ((Date.now() - Number(prev.at || 0)) < 5 * 60 * 1000) { showToast('Please wait 5 minutes after the earlier attempt, then try again.', 'warning'); return; }
+        }
+        if (prev && prev.txHash) {
+            setPayButtons(withdrawalId, true, 'Checking BSC…');
+            await ensureBsc();
+            const r = await eth('eth_getTransactionReceipt', [prev.txHash]).catch(() => null);
+            if (r && r.status === '0x1') { await finishPaid(uid, withdrawalId, lockRef, prev, r); return; }
+            if (r && r.status === '0x0') {
+                await set(lockRef, null);
+                showToast('Earlier payment FAILED on BSC (no money left your wallet). Click Pay again to retry.', 'warning');
+                return;
+            }
+            showToast(`⏳ A payment was already sent (TX ${prev.txHash.slice(0, 12)}…) and is not confirmed yet. Check BscScan — do NOT pay manually.`, 'warning');
+            window.open(BSCSCAN_TX + prev.txHash, '_blank', 'noopener');
+            return;
+        }
+
+        // ---- wallet + network + balances
+        const accounts = await eth('eth_requestAccounts');
+        const from = accounts && accounts[0];
+        if (!from) throw new Error('Wallet not connected');
+        await ensureBsc();
+        const decimals = await tokenDecimals(tokenInfo.address);
+        const units = toUnits(amountStr, decimals);
+        const [bal, bnb] = await Promise.all([tokenBalance(tokenInfo.address, from), eth('eth_getBalance', [from, 'latest'])]);
+        if (bal < units) throw new Error(`Not enough ${cur} in your wallet (${fromUnits(bal, decimals, tokenInfo.dp)} ${cur}).`);
+        if (BigInt(bnb) === 0n) throw new Error('No BNB in your wallet for gas fee.');
+
+        const user = tx.user || allUsers[uid] || {};
+        const ok = confirm(`💸 ONE-CLICK PAY\n\nUser: ${user.name || ''} (${user.username || uid})\nPay: ${amountStr} ${cur} (BEP-20)\nTo: ${to}\nFrom (your wallet): ${from}\n\nYour wallet will ask you to confirm. Continue?`);
+        if (!ok) return;
+
+        // ---- LOCK (only one payment per withdrawal, ever)
+        const lockRes = await runTransaction(lockRef, (curLock) => {
+            if (curLock && (curLock.txHash || (Date.now() - Number(curLock.at || 0)) < 5 * 60 * 1000)) return; // someone else is paying
+            return { status: 'sending', at: Date.now(), by: auth.currentUser?.email || 'admin', uid, withdrawalId, token: cur, amount: amountStr, to, from };
+        });
+        if (!lockRes.committed) throw new Error('Another admin / tab is paying this withdrawal right now.');
+        lockedByMe = true;
+
+        setPayButtons(withdrawalId, true, 'Confirm in wallet…');
+        const data = '0xa9059cbb' + hexPad(to.toLowerCase()) + hexPad(units.toString(16));
+        sentHash = await eth('eth_sendTransaction', [{ from, to: tokenInfo.address, data, value: '0x0' }]);
+        const info = { txHash: sentHash, from, to, token: cur, amount: amountStr };
+        await update(lockRef, { status: 'sent', txHash: sentHash, sentAt: Date.now() });
+        writeAuditLog({ type: 'withdrawal_pay_sent', uid, withdrawalId, ...info, timestamp: Date.now() });
+
+        setPayButtons(withdrawalId, true, 'Waiting for BSC…');
+        const receipt = await waitReceipt(sentHash);
+        if (!receipt) {
+            showToast(`⏳ Sent (TX ${sentHash.slice(0, 12)}…) but not confirmed yet. Click Pay later to check — it will NOT send again.`, 'warning');
+            return;
+        }
+        if (receipt.status !== '0x1') {
+            await set(lockRef, null);
+            showToast('❌ Payment FAILED on BSC. Nothing was approved. You can try again.', 'error');
+            return;
+        }
+        await finishPaid(uid, withdrawalId, lockRef, info, receipt);
+    } catch (err) {
+        console.error('One-Click Pay error:', err);
+        // Release the lock ONLY if nothing was sent
+        if (lockedByMe && !sentHash) { try { await set(lockRef, null); } catch (_) { /* ignore */ } }
+        const msg = err && (err.code === 4001 || /reject|denied/i.test(err.message || '')) ? 'Cancelled in wallet. Nothing was sent.' : (err && err.message) || 'Payment failed';
+        showToast('❌ ' + msg, 'error');
+    } finally {
+        payInProgress.delete(withdrawalId);
+        setPayButtons(withdrawalId, false);
+    }
+};
+
+// ============================================================
 // WITHDRAWALS TAB
 // ============================================================
 function renderWithdrawalsTab() {
@@ -1412,8 +1664,10 @@ function renderWithdrawalsTab() {
                         ${list.map((w, i) => {
                             const user = w.user || allUsers[w.uid] || { name: 'Unknown', username: 'N/A' };
                             const status = String(w.status || 'pending').toLowerCase();
-                            const statusClass = status === 'pending' ? 'badge-pending' : ['approved','success','paid'].includes(status) ? 'badge-approved' : 'badge-rejected';
-                            const statusText = status === 'pending' ? '⏳ Pending' : ['approved','success','paid'].includes(status) ? '✅ Done' : '❌ Rejected';
+                            const statusClass = (status === 'pending' || status === 'processing') ? 'badge-pending' : ['approved','success','paid'].includes(status) ? 'badge-approved' : 'badge-rejected';
+                            const statusText = status === 'pending' ? '⏳ Pending' : status === 'processing' ? '⚡ Auto paying' : ['approved','success','paid'].includes(status) ? (w.paidVia === 'auto_pay' ? '⚡ Auto paid' : '✅ Done') : '❌ Rejected';
+                            const autoNote = (status === 'pending' && w.autoPayStatus === 'to_admin' && w.autoPayReason)
+                                ? `<br><small style="color:#fbbf24;font-size:0.68rem;">Auto: ${escapeHtml(w.autoPayReason)}</small>` : '';
                             const isDirectOffer = w.type === 'direct_offer_withdrawal';
                             const walletAddr = w.walletAddress || w.wallet || w.address || w.toAddress || '';
 
@@ -1444,12 +1698,13 @@ function renderWithdrawalsTab() {
                                     })()}</td>
                                     <td>${walletHtml}</td>
                                     <td style="font-size:0.8rem;color:#8899bb;">${escapeHtml(new Date(w.timestamp || 0).toLocaleString('en-IN'))}</td>
-                                    <td><span class="${statusClass}">${statusText}</span>${refundNote}</td>
+                                    <td><span class="${statusClass}">${statusText}</span>${refundNote}${autoNote}</td>
                                     <td>
                                         ${status === 'pending' && !isDirectOffer ? `
+                                            ${isEvmAddress(walletAddr) && PAY_TOKENS[String(w.currency || 'USDT').toUpperCase()] ? `<button class="btn btn-warning-custom btn-sm me-1 mb-1" title="Pay from your wallet (BSC) and approve" data-pay-wid="${escapeAttr(w.withdrawalId || '')}" data-uid="${escapeAttr(w.uid)}" data-wid="${escapeAttr(w.withdrawalId || '')}" onclick="payWithdrawal(this.dataset.uid, this.dataset.wid)"><i class="bi bi-send-fill"></i> Pay</button>` : ''}
                                             <button class="btn btn-success-custom btn-sm me-1" data-uid="${escapeAttr(w.uid)}" data-wid="${escapeAttr(w.withdrawalId || '')}" onclick="approveWithdrawal(this.dataset.uid, this.dataset.wid)"><i class="bi bi-check-lg"></i></button>
                                             <button class="btn btn-danger-custom btn-sm" data-uid="${escapeAttr(w.uid)}" data-wid="${escapeAttr(w.withdrawalId || '')}" onclick="rejectWithdrawal(this.dataset.uid, this.dataset.wid)"><i class="bi bi-x-lg"></i></button>
-                                        ` : isDirectOffer ? `<span style="color:#f59e0b;font-size:0.7rem;">Manage in Direct Offer page</span>` : `<span style="color:#34d399;font-size:0.75rem;">✓ Done</span>`}
+                                        ` : status === 'processing' ? `<span style="color:#fbbf24;font-size:0.72rem;">Server is paying — do NOT pay manually</span>${w.payTxHash ? `<br><a href="${escapeAttr(BSCSCAN_TX + w.payTxHash)}" target="_blank" rel="noopener" style="color:#60a5fa;font-size:0.7rem;"><i class="bi bi-box-arrow-up-right"></i> BscScan</a>` : ''}<br><a href="#" style="color:#60a5fa;font-size:0.7rem;" onclick="event.preventDefault();switchTab('autopay')">Check in Auto Pay tab</a>` : isDirectOffer ? `<span style="color:#f59e0b;font-size:0.7rem;">Manage in Direct Offer page</span>` : `<span style="color:#34d399;font-size:0.75rem;">✓ Done</span>${w.payTxHash ? `<br><a href="${escapeAttr(BSCSCAN_TX + w.payTxHash)}" target="_blank" rel="noopener" style="color:#60a5fa;font-size:0.7rem;"><i class="bi bi-box-arrow-up-right"></i> BscScan</a>` : ''}`}
                                     </td>
                                 </tr>
                             `;
@@ -1903,11 +2158,402 @@ function renderSettingsTab() {
     `;
 }
 
+
+// ============================================================
+// ✉️ EMAIL CHANGE (v18) — admin changes a user's LOGIN email
+// Uses the Cloud Function "adminChangeEmail" (server / Admin SDK).
+// ============================================================
+function findUserForEmailTool(q) {
+    const v = String(q || '').trim();
+    if (!v) return null;
+    if (allUsers[v]) return v;
+    const low = v.toLowerCase();
+    for (const [uid, u] of Object.entries(allUsers)) {
+        if (!u) continue;
+        if (String(u.email || '').toLowerCase() === low || String(u.username || '').toLowerCase() === low ||
+            String(u.referralCode || '').toLowerCase() === low) return uid;
+    }
+    return null;
+}
+
+async function loadEmailLogs() {
+    emailTool.logsLoading = true;
+    try {
+        const snap = await get(query(ref(db, 'admin/emailChanges'), limitToLast(30)));
+        const list = [];
+        snap.forEach(c => { list.push({ id: c.key, ...(c.val() || {}) }); });
+        emailTool.logs = list.sort((a, b) => (b.at || 0) - (a.at || 0));
+    } catch (e) {
+        console.warn('Email change log not readable:', e.message);
+        emailTool.logs = [];
+    }
+    emailTool.logsLoading = false;
+    if (currentTab === 'email') renderDashboard();
+}
+
+window.emailToolFind = function () {
+    const q = document.getElementById('etSearch')?.value || '';
+    const uid = findUserForEmailTool(q);
+    emailTool.uid = uid;
+    emailTool.result = null;
+    emailTool.error = uid ? '' : 'No user found for this User ID / email / username.';
+    renderDashboard();
+};
+
+window.emailToolClear = function () {
+    emailTool.uid = null; emailTool.result = null; emailTool.error = '';
+    ['etSearch', 'etNew', 'etConfirm', 'etReason'].forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
+    renderDashboard();
+};
+
+window.emailToolSubmit = async function () {
+    if (emailTool.busy || !emailTool.uid) return;
+    const u = allUsers[emailTool.uid] || {};
+    const newEmail = (document.getElementById('etNew')?.value || '').trim().toLowerCase();
+    const confirmEmail = (document.getElementById('etConfirm')?.value || '').trim().toLowerCase();
+    const reason = (document.getElementById('etReason')?.value || '').trim();
+    const logoutAll = !!document.getElementById('etLogout')?.checked;
+    const resetLink = !!document.getElementById('etReset')?.checked;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(newEmail)) { showToast('❌ Enter a valid new email.', 'error'); return; }
+    if (newEmail !== confirmEmail) { showToast('❌ New email and Confirm email do not match.', 'error'); return; }
+    if (reason.length < 5) { showToast('❌ Please write the reason (how you verified the user).', 'error'); return; }
+    if (!confirm(`✉️ CHANGE LOGIN EMAIL\n\nUser: ${u.name || ''} (${emailTool.uid})\nOld: ${u.email || '—'}\nNew: ${newEmail}\n\nThe user will log in with the NEW email from now on.${logoutAll ? '\nThe user will be logged out on all devices.' : ''}\n\nContinue?`)) return;
+
+    emailTool.busy = true; emailTool.error = ''; emailTool.result = null;
+    renderDashboard();
+    try {
+        const res = await httpsCallable(functions, 'adminChangeEmail')({ uid: emailTool.uid, newEmail, reason, logoutAll, resetLink });
+        const r = res.data || {};
+        if (r.ok) {
+            emailTool.result = r;
+            showToast(`✅ Email changed: ${r.oldEmail || '—'} → ${r.newEmail}`, 'success');
+            ['etNew', 'etConfirm', 'etReason'].forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
+            writeAuditLog({ type: 'email_change', uid: emailTool.uid, oldEmail: r.oldEmail, newEmail: r.newEmail, timestamp: Date.now() });
+            emailTool.logs = null; loadEmailLogs();
+        } else {
+            emailTool.error = r.error || 'Email could not be changed.';
+            showToast('❌ ' + emailTool.error, 'error');
+        }
+    } catch (e) {
+        const code = String(e.code || '');
+        emailTool.error = (code.includes('not-found') || code.includes('internal') || code.includes('unavailable'))
+            ? `Could not reach the server function "adminChangeEmail". Please check that rnd-functions.zip is deployed. (${e.message || code})`
+            : (e.message || 'Request failed');
+        showToast('❌ ' + emailTool.error, 'error');
+    } finally {
+        emailTool.busy = false;
+        renderDashboard();
+    }
+};
+
+window.emailToolCopy = function (text) {
+    navigator.clipboard.writeText(text).then(() => showToast('✅ Copied', 'success')).catch(() => showToast('❌ Copy failed', 'error'));
+};
+
+function renderEmailTab() {
+    const uid = emailTool.uid;
+    const u = uid ? (allUsers[uid] || {}) : null;
+    const r = emailTool.result;
+    const fmtTime = (t) => t ? new Date(t).toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
+    return `
+        <div class="card-glass" id="emailTool">
+            <div class="card-title"><i class="bi bi-envelope-at text-success me-2"></i>Change User Login Email</div>
+            <p class="text-muted" style="font-size:0.82rem;margin-bottom:14px;">
+                Use this when a user lost their phone or their email is closed. <b>First verify the user</b> (call / video / old details).
+                The user then logs in with the NEW email. Balance, packages, User ID and referral code do not change.
+            </p>
+            <div class="row g-2 mb-3">
+                <div class="col-md-8">
+                    <input type="text" id="etSearch" class="form-control form-control-custom" placeholder="User ID, current email, username or referral code" autocomplete="off" spellcheck="false"
+                        onkeydown="if(event.key==='Enter'){event.preventDefault();emailToolFind();}">
+                </div>
+                <div class="col-md-4 d-flex gap-2">
+                    <button type="button" class="btn-primary-custom" style="flex:1" onclick="emailToolFind()"><i class="bi bi-search me-1"></i>Find User</button>
+                    <button type="button" class="btn btn-outline-secondary btn-sm" onclick="emailToolClear()" title="Clear"><i class="bi bi-x-lg"></i></button>
+                </div>
+            </div>
+            ${emailTool.error ? `<div class="alert alert-danger py-2" style="font-size:0.85rem;">${escapeHtml(emailTool.error)}</div>` : ''}
+            ${u ? `
+            <div class="row g-3">
+                <div class="col-md-5">
+                    <div style="padding:14px;border-radius:12px;background:rgba(46,204,113,0.05);border:1px solid rgba(46,204,113,0.15);">
+                        <div class="info-row"><span class="label">Name</span><span class="value">${escapeHtml(u.name || '—')}</span></div>
+                        <div class="info-row"><span class="label">Username</span><span class="value">${escapeHtml(u.username || '—')}</span></div>
+                        <div class="info-row"><span class="label">User ID</span><span class="value" style="font-family:monospace;font-size:0.75rem;word-break:break-all;">${escapeHtml(uid)}</span></div>
+                        <div class="info-row"><span class="label">Current email</span><span class="value" style="color:#fbbf24;word-break:break-all;">${escapeHtml(u.email || '—')}</span></div>
+                        <div class="info-row"><span class="label">Referral code</span><span class="value">${escapeHtml(u.referralCode || '—')}</span></div>
+                        <div class="info-row"><span class="label">Joined</span><span class="value">${escapeHtml(fmtTime(u.createdAt))}</span></div>
+                        ${u.emailChangedAt ? `<div class="info-row"><span class="label">Email last changed</span><span class="value">${escapeHtml(fmtTime(u.emailChangedAt))}</span></div>` : ''}
+                        ${u.banned === true || u.banned === 'true' ? '<div class="text-danger mt-2" style="font-size:0.8rem;">⚠️ This user is banned.</div>' : ''}
+                    </div>
+                </div>
+                <div class="col-md-7">
+                    <label class="form-label">New email</label>
+                    <input type="email" id="etNew" class="form-control form-control-custom mb-2" placeholder="new@email.com" autocomplete="off" spellcheck="false">
+                    <label class="form-label">Confirm new email</label>
+                    <input type="email" id="etConfirm" class="form-control form-control-custom mb-2" placeholder="Type the new email again" autocomplete="off" spellcheck="false">
+                    <label class="form-label">Reason / how you verified the user</label>
+                    <input type="text" id="etReason" class="form-control form-control-custom mb-2" maxlength="300" placeholder="e.g. Phone lost — verified on video call, old email + mobile matched">
+                    <div class="form-check mb-1">
+                        <input class="form-check-input" type="checkbox" id="etLogout" checked>
+                        <label class="form-check-label" for="etLogout" style="font-size:0.85rem;">Log the user out on ALL devices (recommended if the phone was stolen)</label>
+                    </div>
+                    <div class="form-check mb-3">
+                        <input class="form-check-input" type="checkbox" id="etReset" checked>
+                        <label class="form-check-label" for="etReset" style="font-size:0.85rem;">Make a "set new password" link for the new email</label>
+                    </div>
+                    <button type="button" class="btn-primary-custom" onclick="emailToolSubmit()" ${emailTool.busy ? 'disabled' : ''}>
+                        ${emailTool.busy ? '<span class="spinner-border spinner-border-sm me-2"></span>Changing...' : '<i class="bi bi-check2-circle me-2"></i>Change Email'}
+                    </button>
+                </div>
+            </div>` : ''}
+            ${r ? `
+            <div class="mt-3" style="padding:14px;border-radius:12px;background:rgba(46,204,113,0.08);border:1px solid rgba(46,204,113,0.3);">
+                <div style="color:#2ecc71;font-weight:700;margin-bottom:6px;"><i class="bi bi-check-circle-fill me-1"></i>Email changed successfully</div>
+                <div style="font-size:0.85rem;">${escapeHtml(r.oldEmail || '—')} → <b>${escapeHtml(r.newEmail)}</b>${r.loggedOutAllDevices ? ' • logged out on all devices' : ''}</div>
+                ${r.resetLink ? `
+                <div class="mt-2" style="font-size:0.82rem;">Send this link to the user (WhatsApp / SMS) so they can set a new password:</div>
+                <div class="d-flex gap-2 mt-1">
+                    <input type="text" readonly id="etLink" class="form-control form-control-custom" value="${escapeAttr(r.resetLink)}" style="font-size:0.72rem;">
+                    <button type="button" class="btn btn-success btn-sm" onclick="emailToolCopy(document.getElementById('etLink').value)"><i class="bi bi-clipboard"></i> Copy</button>
+                </div>
+                <div class="text-muted mt-1" style="font-size:0.72rem;">The link works once and expires after some time. The user can also use "Forgot password" with the new email.</div>` : `
+                <div class="text-muted mt-1" style="font-size:0.78rem;">The user can now use "Forgot password" on the login page with the new email.</div>`}
+            </div>` : ''}
+        </div>
+
+        <div class="card-glass mt-3">
+            <div class="card-title d-flex justify-content-between align-items-center">
+                <span><i class="bi bi-clock-history text-success me-2"></i>Email Change History</span>
+                <button type="button" class="btn btn-outline-secondary btn-sm" onclick="emailTool.logs=null;loadEmailLogs()" ${emailTool.logsLoading ? 'disabled' : ''}><i class="bi bi-arrow-clockwise"></i></button>
+            </div>
+            ${emailTool.logs === null || emailTool.logsLoading ? '<div class="text-muted" style="font-size:0.85rem;"><span class="spinner-border spinner-border-sm me-2"></span>Loading...</div>' :
+              emailTool.logs.length === 0 ? '<div class="text-muted" style="font-size:0.85rem;">No email changes yet.</div>' :
+              `<div class="table-responsive"><table class="table table-dark table-hover" style="font-size:0.8rem;">
+                <thead><tr><th>Date</th><th>User</th><th>Old email</th><th>New email</th><th>Reason</th><th>By</th></tr></thead>
+                <tbody>${emailTool.logs.map(l => `<tr>
+                    <td style="white-space:nowrap;">${escapeHtml(fmtTime(l.at))}</td>
+                    <td>${escapeHtml(l.name || '')}<div style="font-family:monospace;font-size:0.68rem;color:#94a3b8;">${escapeHtml(l.uid || '')}</div></td>
+                    <td style="word-break:break-all;">${escapeHtml(l.oldEmail || '—')}</td>
+                    <td style="word-break:break-all;color:#2ecc71;">${escapeHtml(l.newEmail || '')}</td>
+                    <td>${escapeHtml(l.reason || '')}${l.loggedOutAllDevices ? '<div style="font-size:0.68rem;color:#fbbf24;">logged out all devices</div>' : ''}</td>
+                    <td style="font-size:0.7rem;">${escapeHtml(l.by || '')}</td></tr>`).join('')}</tbody>
+              </table></div>`}
+        </div>`;
+}
+window.emailTool = emailTool;
+window.loadEmailLogs = loadEmailLogs;
+
+// ============================================================
+// ⚡ AUTO PAY (v19) — instant withdrawals from the HOT WALLET
+// Settings are saved in settings/withdrawal (read by the server function
+// withdrawRequest). Hot wallet address + balances come from the Cloud
+// Function "adminHotWallet" (the private key never leaves the server).
+// ============================================================
+const AP_DEFAULTS = { autoPay: false, autoLimitUSDT: 50, autoLimitRND: 50, dailyTotalUSDT: 1000, dailyTotalRND: 5000 };
+let autoPay = { status: null, loading: false, error: '', log: null, saving: false };
+
+function apSettings() {
+    const s = (allSettings && typeof allSettings.withdrawal === 'object' && allSettings.withdrawal) || {};
+    const en = (s.enabled && typeof s.enabled === 'object') ? s.enabled : {};
+    const n = (v, d) => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : d);
+    return {
+        autoPay: s.autoPay === true,
+        autoLimitUSDT: n(s.autoLimitUSDT, AP_DEFAULTS.autoLimitUSDT),
+        autoLimitRND: n(s.autoLimitRND, AP_DEFAULTS.autoLimitRND),
+        dailyTotalUSDT: n(s.dailyTotalUSDT, AP_DEFAULTS.dailyTotalUSDT),
+        dailyTotalRND: n(s.dailyTotalRND, AP_DEFAULTS.dailyTotalRND),
+        enabled: { rndWallet: en.rndWallet !== false, referralWallet: en.referralWallet !== false, swapWallet: en.swapWallet !== false },
+        closedMessage: typeof s.closedMessage === 'string' ? s.closedMessage : '',
+        updatedAt: s.updatedAt || 0, updatedBy: s.updatedBy || ''
+    };
+}
+
+function apRerender() {
+    if (currentTab !== 'autopay') return;
+    const st = captureUiState();
+    renderDashboard();
+    restoreUiState(st);
+}
+
+async function loadAutoPay() {
+    if (autoPay.loading) return;
+    autoPay.loading = true; autoPay.error = '';
+    apRerender();
+    try {
+        const res = await httpsCallable(functions, 'adminHotWallet', { timeout: 120000 })({});
+        autoPay.status = res.data || null;
+    } catch (e) {
+        const code = String(e.code || '');
+        autoPay.error = code.includes('permission') ? 'Admin only.' :
+            `Could not reach the server function "adminHotWallet". Check that Functions v2.0 is deployed. (${e.message || code})`;
+    }
+    try {
+        const snap = await get(query(ref(db, 'admin/autoPay/log'), limitToLast(25)));
+        const list = [];
+        snap.forEach(c => { list.push({ wid: c.key, ...(c.val() || {}) }); });
+        autoPay.log = list.sort((a, b) => (b.paidAt || 0) - (a.paidAt || 0));
+    } catch (e) { autoPay.log = []; }
+    autoPay.loading = false;
+    apRerender();
+}
+
+window.saveAutoPaySettings = async function () {
+    if (autoPay.saving) return;
+    const val = (id) => document.getElementById(id);
+    const num = (id) => Number(String(val(id)?.value || '').trim());
+    const on = !!val('apOn')?.checked;
+    const data = {
+        autoPay: on,
+        autoLimitUSDT: num('apLimitUSDT'), autoLimitRND: num('apLimitRND'),
+        dailyTotalUSDT: num('apCapUSDT'), dailyTotalRND: num('apCapRND'),
+        enabled: { rndWallet: !!val('wdRnd')?.checked, referralWallet: !!val('wdRef')?.checked, swapWallet: !!val('wdSwap')?.checked },
+        closedMessage: String(val('wdClosedMsg')?.value || '').trim().slice(0, 200),
+        updatedAt: Date.now(), updatedBy: auth.currentUser?.email || 'admin'
+    };
+    for (const [k, max] of [['autoLimitUSDT', 100000], ['autoLimitRND', 100000000], ['dailyTotalUSDT', 10000000], ['dailyTotalRND', 1000000000]]) {
+        if (!Number.isFinite(data[k]) || data[k] < 0 || data[k] > max) { showToast(`❌ Please enter a valid number (0 – ${max}).`, 'error'); return; }
+    }
+    const st = autoPay.status;
+    if (on && st && st.keySet === false) {
+        if (!confirm('⚠️ The hot wallet private key is NOT set on the server.\nAuto Pay will not pay anything until you set HOT_WALLET_KEY in Cloud Shell.\n\nSave anyway?')) return;
+    }
+    const before = apSettings();
+    if (on && !before.autoPay) {
+        if (!confirm(`⚡ TURN AUTO PAY ON?\n\nWithdrawals up to ${data.autoLimitUSDT} USDT / ${data.autoLimitRND} RND per user per day will be PAID AUTOMATICALLY from the hot wallet${st && st.address ? `\n${st.address}` : ''}.\n\nCompany limit per day: ${data.dailyTotalUSDT} USDT / ${data.dailyTotalRND} RND.\nBigger withdrawals still wait for your approval.\n\nContinue?`)) return;
+    }
+    if (!data.enabled.rndWallet && before.enabled.rndWallet) {
+        if (!confirm('🔒 Close RND Wallet withdrawals?\n\nUsers will see a message to swap RND to USDT instead.\nPending RND withdrawals are NOT changed.')) return;
+    }
+    autoPay.saving = true; apRerender();
+    try {
+        await set(ref(db, 'settings/withdrawal'), data);
+        allSettings = { ...(allSettings || {}), withdrawal: data };
+        writeAuditLog({ type: 'autopay_settings', ...data, timestamp: Date.now() });
+        showToast(`✅ Saved. Auto Pay is ${on ? 'ON' : 'OFF'}.`, 'success');
+    } catch (e) {
+        showToast('❌ Could not save: ' + (e.message || e), 'error');
+    }
+    autoPay.saving = false; apRerender();
+};
+
+window.apCopy = function (text) {
+    navigator.clipboard.writeText(text).then(() => showToast('✅ Copied', 'success')).catch(() => showToast('❌ Copy failed', 'error'));
+};
+
+function renderAutoPayTab() {
+    const s = apSettings();
+    const st = autoPay.status;
+    const fmtTime = (t) => t ? new Date(t).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : '—';
+    const bal = (v, dp) => { const n = Number(v); return Number.isFinite(n) ? n.toLocaleString('en-US', { maximumFractionDigits: dp }) : '—'; };
+    const lowBnb = st && st.balances && Number(st.balances.BNB) < 0.005;
+    const sw = (id, checked, label, sub) => `
+        <div class="form-check form-switch mb-2">
+            <input class="form-check-input" type="checkbox" role="switch" id="${id}" ${checked ? 'checked' : ''} style="cursor:pointer;">
+            <label class="form-check-label" for="${id}" style="font-size:0.88rem;cursor:pointer;">${label}${sub ? `<div class="text-muted" style="font-size:0.74rem;">${sub}</div>` : ''}</label>
+        </div>`;
+    return `
+        <div class="row g-3">
+            <div class="col-lg-5">
+                <div class="card-glass h-100">
+                    <div class="card-title d-flex justify-content-between align-items-center">
+                        <span><i class="bi bi-safe2 text-success me-2"></i>Hot Wallet</span>
+                        <button type="button" class="btn btn-outline-secondary btn-sm" onclick="loadAutoPay()" ${autoPay.loading ? 'disabled' : ''}>${autoPay.loading ? '<span class="spinner-border spinner-border-sm"></span>' : '<i class="bi bi-arrow-clockwise"></i>'} Refresh</button>
+                    </div>
+                    ${autoPay.error ? `<div class="alert alert-danger py-2" style="font-size:0.82rem;">${escapeHtml(autoPay.error)}</div>` : ''}
+                    ${!st && !autoPay.error ? '<div class="text-muted" style="font-size:0.85rem;"><span class="spinner-border spinner-border-sm me-2"></span>Loading from server...</div>' : ''}
+                    ${st ? `
+                        <div class="info-row"><span class="label">Private key on server</span><span class="value">${st.keySet ? '<span style="color:#34d399;">✅ Set</span>' : '<span style="color:#f87171;">❌ Not set</span>'}</span></div>
+                        ${st.address ? `
+                        <div class="info-row"><span class="label">Address</span><span class="value" style="font-family:monospace;font-size:0.72rem;word-break:break-all;">${escapeHtml(st.address)}
+                            <button class="btn-copy" onclick="apCopy('${escapeAttr(st.address)}')"><i class="bi bi-clipboard"></i></button>
+                            <a href="https://bscscan.com/address/${escapeAttr(st.address)}" target="_blank" rel="noopener" style="color:#60a5fa;margin-left:4px;"><i class="bi bi-box-arrow-up-right"></i></a></span></div>` : ''}
+                        ${st.balances ? `
+                        <div class="row g-2 my-2">
+                            <div class="col-4"><div style="padding:10px;border-radius:10px;background:rgba(46,204,113,0.06);text-align:center;"><div style="font-size:0.68rem;color:#8899bb;font-weight:700;">USDT</div><div style="font-weight:800;color:#34d399;">${bal(st.balances.USDT, 2)}</div></div></div>
+                            <div class="col-4"><div style="padding:10px;border-radius:10px;background:rgba(96,165,250,0.06);text-align:center;"><div style="font-size:0.68rem;color:#8899bb;font-weight:700;">RND</div><div style="font-weight:800;color:#60a5fa;">${bal(st.balances.RND, 4)}</div></div></div>
+                            <div class="col-4"><div style="padding:10px;border-radius:10px;background:rgba(251,191,36,0.06);text-align:center;"><div style="font-size:0.68rem;color:#8899bb;font-weight:700;">BNB (gas)</div><div style="font-weight:800;color:${lowBnb ? '#f87171' : '#fbbf24'};">${bal(st.balances.BNB, 5)}</div></div></div>
+                        </div>
+                        ${lowBnb ? '<div class="text-danger" style="font-size:0.78rem;">⚠️ BNB is low — add BNB for gas, otherwise withdrawals go to admin.</div>' : ''}` : ''}
+                        ${st.networkError ? `<div class="text-warning" style="font-size:0.78rem;">BSC network: ${escapeHtml(st.networkError)}</div>` : ''}
+                        <div class="info-row"><span class="label">Auto paid today (${escapeHtml(st.today || '')})</span><span class="value">${bal(st.todayTotal && st.todayTotal.USDT, 2)} USDT • ${bal(st.todayTotal && st.todayTotal.RND, 4)} RND</span></div>
+                        ${(st.sentPending || []).length ? `<div class="mt-2" style="font-size:0.78rem;color:#fbbf24;">⏳ Sent, waiting for BSC (${st.sentPending.length}): ${st.sentPending.map(p => `<a href="${escapeAttr(BSCSCAN_TX + p.txHash)}" target="_blank" rel="noopener" style="color:#60a5fa;">${escapeHtml(p.amount + ' ' + p.token)}</a>`).join(', ')}<br><span class="text-muted">Press Refresh after a minute — it finishes them automatically. Do NOT pay them manually.</span></div>` : ''}
+                        ${(st.resolved || []).length ? `<div class="mt-1" style="font-size:0.78rem;color:#34d399;">✓ Finished now: ${st.resolved.length}</div>` : ''}
+                    ` : ''}
+                    <div class="text-muted mt-3" style="font-size:0.74rem;">
+                        To change the wallet: Cloud Shell → <code>firebase functions:secrets:set HOT_WALLET_KEY</code> → paste the new key → deploy.
+                        Keep only a small amount in the hot wallet and top it up when needed.
+                    </div>
+                </div>
+            </div>
+
+            <div class="col-lg-7">
+                <div class="card-glass h-100">
+                    <div class="card-title"><i class="bi bi-lightning-charge-fill text-warning me-2"></i>Auto Pay Settings
+                        <span class="${s.autoPay ? 'badge-approved' : 'badge-rejected'}" style="margin-left:8px;font-size:0.72rem;">${s.autoPay ? 'ON' : 'OFF'}</span></div>
+                    ${sw('apOn', s.autoPay, '<b>Auto Pay</b> — pay small withdrawals instantly (no admin)', 'OFF = every withdrawal waits for your approval (old way).')}
+                    <div class="row g-2 mt-1">
+                        <div class="col-6">
+                            <label class="form-label" style="font-size:0.8rem;">Auto limit per user per day (USDT)</label>
+                            <input type="number" id="apLimitUSDT" class="form-control form-control-custom" min="0" step="1" value="${escapeAttr(String(s.autoLimitUSDT))}">
+                        </div>
+                        <div class="col-6">
+                            <label class="form-label" style="font-size:0.8rem;">Auto limit per user per day (RND)</label>
+                            <input type="number" id="apLimitRND" class="form-control form-control-custom" min="0" step="1" value="${escapeAttr(String(s.autoLimitRND))}">
+                        </div>
+                        <div class="col-6">
+                            <label class="form-label" style="font-size:0.8rem;">Company max auto per day (USDT)</label>
+                            <input type="number" id="apCapUSDT" class="form-control form-control-custom" min="0" step="1" value="${escapeAttr(String(s.dailyTotalUSDT))}">
+                        </div>
+                        <div class="col-6">
+                            <label class="form-label" style="font-size:0.8rem;">Company max auto per day (RND)</label>
+                            <input type="number" id="apCapRND" class="form-control form-control-custom" min="0" step="1" value="${escapeAttr(String(s.dailyTotalRND))}">
+                        </div>
+                    </div>
+                    <div class="text-muted mt-1 mb-3" style="font-size:0.74rem;">More than the user limit → waits for admin approval. Fees stay the same (RND 5%, Referral 5%, Swap 20%).</div>
+
+                    <div style="font-weight:700;font-size:0.85rem;margin-bottom:6px;">Withdrawals open for users</div>
+                    ${sw('wdRnd', s.enabled.rndWallet, 'RND Wallet withdrawal', 'OFF = users can only swap RND to USDT.')}
+                    ${sw('wdRef', s.enabled.referralWallet, 'Referral Wallet withdrawal (USDT)')}
+                    ${sw('wdSwap', s.enabled.swapWallet, 'Swap Wallet withdrawal (USDT)')}
+                    <label class="form-label mt-1" style="font-size:0.8rem;">Message when a withdrawal is closed (optional)</label>
+                    <input type="text" id="wdClosedMsg" class="form-control form-control-custom mb-3" maxlength="200" placeholder="e.g. RND withdrawal is closed. Please swap RND to USDT." value="${escapeAttr(s.closedMessage)}">
+
+                    <button type="button" class="btn-primary-custom" onclick="saveAutoPaySettings()" ${autoPay.saving ? 'disabled' : ''}>
+                        ${autoPay.saving ? '<span class="spinner-border spinner-border-sm me-2"></span>Saving...' : '<i class="bi bi-save me-2"></i>Save Settings'}
+                    </button>
+                    ${s.updatedAt ? `<div class="text-muted mt-2" style="font-size:0.72rem;">Last saved ${escapeHtml(fmtTime(s.updatedAt))} by ${escapeHtml(s.updatedBy)}</div>` : ''}
+                </div>
+            </div>
+
+            <div class="col-12">
+                <div class="card-glass">
+                    <div class="card-title"><i class="bi bi-clock-history text-success me-2"></i>Recent Auto Payments</div>
+                    ${autoPay.log === null ? '<div class="text-muted" style="font-size:0.85rem;"><span class="spinner-border spinner-border-sm me-2"></span>Loading...</div>' :
+                      autoPay.log.length === 0 ? '<div class="text-muted" style="font-size:0.85rem;">No auto payments yet.</div>' : `
+                    <div class="table-responsive"><table class="table table-custom" style="font-size:0.8rem;">
+                        <thead><tr><th>Date</th><th>User</th><th>Paid</th><th>To</th><th>TX</th></tr></thead>
+                        <tbody>${autoPay.log.map(l => { const u = allUsers[l.uid] || {}; return `<tr>
+                            <td style="white-space:nowrap;">${escapeHtml(fmtTime(l.paidAt))}</td>
+                            <td><strong>${escapeHtml(u.name || '—')}</strong><br><small style="color:#556688;">${escapeHtml(u.username || l.uid || '')}</small></td>
+                            <td style="color:#34d399;font-weight:700;">${escapeHtml(String(l.paidAmount || ''))} ${escapeHtml(l.paidToken || '')}</td>
+                            <td style="font-family:monospace;font-size:0.7rem;">${escapeHtml(String(l.paidTo || '').slice(0, 10))}…${escapeHtml(String(l.paidTo || '').slice(-6))}</td>
+                            <td>${l.payTxHash ? `<a href="${escapeAttr(BSCSCAN_TX + l.payTxHash)}" target="_blank" rel="noopener" style="color:#60a5fa;"><i class="bi bi-box-arrow-up-right"></i> BscScan</a>` : '—'}</td>
+                        </tr>`; }).join('')}</tbody>
+                    </table></div>`}
+                </div>
+            </div>
+        </div>`;
+}
+window.loadAutoPay = loadAutoPay;
+
 // ============================================================
 // SWITCH TAB
 // ============================================================
 window.switchTab = function(tab) {
     currentTab = tab;
+    if (tab === 'email' && emailTool.logs === null && !emailTool.logsLoading) loadEmailLogs();
+    if (tab === 'autopay' && !autoPay.loading) setTimeout(loadAutoPay, 0);
     if (tab !== 'users') {
         mobileAdjustUser = null;
     }
