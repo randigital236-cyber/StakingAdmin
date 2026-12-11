@@ -1,4 +1,9 @@
 // ============================================================
+// RANK REWARD ADMIN — v5 (12 Dec 2026, READ-ONLY)
+// v5: own-package condition REMOVED (same as server v3.2+ and user page):
+//     a rank needs only Team Business. Rewards held by the earning limit
+//     are listed with paid / on-hold amounts; the checker shows "On Hold".
+// ----- older notes -----
 // RANK REWARD ADMIN — v3 (2026 redesign, READ-ONLY)
 // ============================================================
 // - Uses the SAME rank config as the user page (rank-config.js):
@@ -42,11 +47,11 @@ const db = getDatabase(app);
 // ============================================================
 const RANK_LEVELS = [
     { key: 'member',          rank: 'Member',           minBusiness: 0,      minPackage: 0,   reward: 0,    icon: '👤', order: 0 },
-    { key: 'executive',       rank: 'Executive',        minBusiness: 3000,   minPackage: 100, reward: 100,  icon: '📈', order: 1 },
-    { key: 'seniorExecutive', rank: 'Senior Executive', minBusiness: 10000,  minPackage: 100, reward: 200,  icon: '⭐', order: 2 },
-    { key: 'manager',         rank: 'Manager',          minBusiness: 25000,  minPackage: 150, reward: 500,  icon: '👔', order: 3 },
-    { key: 'seniorManager',   rank: 'Senior Manager',   minBusiness: 50000,  minPackage: 200, reward: 1000, icon: '🏆', order: 4 },
-    { key: 'diamond',         rank: 'Diamond',          minBusiness: 100000, minPackage: 250, reward: 2500, icon: '💎', order: 5 }
+    { key: 'executive',       rank: 'Executive',        minBusiness: 3000,   minPackage: 0, reward: 100,  icon: '📈', order: 1 },
+    { key: 'seniorExecutive', rank: 'Senior Executive', minBusiness: 10000,  minPackage: 0, reward: 200,  icon: '⭐', order: 2 },
+    { key: 'manager',         rank: 'Manager',          minBusiness: 25000,  minPackage: 0, reward: 500,  icon: '👔', order: 3 },
+    { key: 'seniorManager',   rank: 'Senior Manager',   minBusiness: 50000,  minPackage: 0, reward: 1000, icon: '🏆', order: 4 },
+    { key: 'diamond',         rank: 'Diamond',          minBusiness: 100000, minPackage: 0, reward: 2500, icon: '💎', order: 5 }
 ];
 
 // Package statuses that count as a real, verified purchase
@@ -96,6 +101,7 @@ function rankStatus(level, teamBusiness, packageInvestment, completed) {
 
 const STATE_LABELS = {
     achieved: 'Reward Credited',
+    held: 'On Hold',
     eligible: 'Eligible for Reward',
     package_pending: 'Package Requirement Pending',
     business_pending: 'Team Business Pending',
@@ -173,7 +179,8 @@ async function loadData() {
         const list = rr[uid];
         if (!list || typeof list !== 'object') continue;
         for (const [key, c] of Object.entries(list)) {
-            if (!c || typeof c !== 'object' || String(c.status || '').toLowerCase() !== 'completed') continue;
+            const cst = String((c && c.status) || '').toLowerCase();
+            if (!c || typeof c !== 'object' || (cst !== 'completed' && cst !== 'held')) continue;
             const lvl = RANK_BY_KEY[key] || {};
             const u = users[uid] || {};
             claims.push({
@@ -182,6 +189,7 @@ async function loadData() {
                 icon: lvl.icon || '🏆',
                 order: lvl.order || 0,
                 reward: num(c.rewardAmount) || lvl.reward || 0,
+                held: cst === 'held', paidAmount: num(c.paidAmount), heldAmount: num(c.heldAmount),
                 teamBusinessAtReward: num(c.teamBusinessAtReward),
                 packageAtReward: c.packageInvestmentAtReward,
                 currentTeamBusiness: u.teamBusiness,
@@ -212,7 +220,6 @@ function renderConfig() {
           <button class="cfg-card" data-rank="${esc(l.key)}" type="button">
             <div class="cfg-top"><span class="cfg-ico">${esc(l.icon)}</span><b>${esc(l.rank)}</b><span class="cfg-count">${count}</span></div>
             <div class="cfg-row"><span>Team Business</span><b>${money0(l.minBusiness)}</b></div>
-            <div class="cfg-row"><span>Min. package</span><b>${money0(l.minPackage)}</b></div>
             <div class="cfg-row"><span>Reward</span><b class="gold">${money0(l.reward)}</b></div>
           </button>`;
     }).join('');
@@ -227,7 +234,7 @@ function renderConfig() {
 
 function renderSummary() {
     const usersSet = new Set(allClaims.map((c) => c.uid));
-    const total = allClaims.reduce((s, c) => s + c.reward, 0);
+    const total = allClaims.reduce((s, c) => s + (c.held ? c.paidAmount : c.reward), 0);   // paid only (held part not paid yet)
     const highest = allClaims.reduce((h, c) => (!h || c.order > h.order ? c : h), null);
     $('totalUsers').textContent = String(usersSet.size);
     $('totalReward').textContent = money0(total);
@@ -257,9 +264,9 @@ function renderTable() {
           <span class="mono" title="${esc(c.uid)}">${esc(c.uid)}</span>
         </div>
         <div class="cr-rank"><span class="rank-pill">${esc(c.icon)} ${esc(c.rank)}</span></div>
-        <div class="cr-amt">${money0(c.reward)}<small>reward</small></div>
+        <div class="cr-amt">${money0(c.reward)}<small>${c.held ? `paid ${money0(c.paidAmount)} • <b style="color:#fbbf24">on hold ${money0(c.heldAmount)}</b>` : 'reward'}</small></div>
         <div class="cr-tb">${money0(c.teamBusinessAtReward)}<small>business at reward • now ${money0(c.currentTeamBusiness)}</small>
-          ${c.packageAtReward !== undefined ? `<small>package at reward ${money0(c.packageAtReward)}</small>` : '<small>old rule (no package check)</small>'}</div>
+</div>
         <div class="cr-date">${esc(formatDate(c.creditedAt))}<small class="mono">${esc(c.transactionId)}</small></div>
       </div>`).join('');
     const more = filtered.length - rows.length;
@@ -301,18 +308,19 @@ async function checkUser() {
         out.innerHTML = `
           <div class="chk-head">
             <div><b>${esc(name || 'Unknown')}</b><span>${esc(email || 'N/A')}</span><span class="mono">${esc(uid)}</span></div>
-            <div class="chk-stats"><div><small>Team Business</small><b>${money0(tb)}</b></div><div><small>Package Investment</small><b>${money0(inv.total)}</b><small>${inv.count} package(s)</small></div></div>
+            <div class="chk-stats"><div><small>Team Business</small><b>${money0(tb)}</b></div><div><small>Own packages</small><b>${money0(inv.total)}</b><small>${inv.count} package(s) • not a rank condition</small></div></div>
           </div>
           <div class="chk-list">
             ${RANK_LEVELS.filter((l) => l.reward > 0).map((l) => {
                 const done = !!(rewards[l.key] && rewards[l.key].status === 'completed');
+                const held = !!(rewards[l.key] && rewards[l.key].status === 'held');
                 const st = rankStatus(l, tb, inv.total, done);
+                const state = held ? 'held' : st.state;
                 return `
                   <div class="chk-row">
                     <span class="chk-rank">${esc(l.icon)} ${esc(l.rank)}</span>
                     <span class="chk-cond ${st.businessOk ? 'ok' : 'no'}">Business ${money0(Math.min(num(tb), l.minBusiness))}/${money0(l.minBusiness)}</span>
-                    <span class="chk-cond ${st.packageOk ? 'ok' : 'no'}">Package ${money0(Math.min(inv.total, l.minPackage))}/${money0(l.minPackage)}</span>
-                    <span class="st-pill st-${st.state}">${esc(STATE_LABELS[st.state])}</span>
+                    <span class="st-pill st-${state}">${esc(held ? `On Hold (paid ${money0(rewards[l.key].paidAmount)}, held ${money0(rewards[l.key].heldAmount)})` : STATE_LABELS[state])}</span>
                   </div>`;
             }).join('')}
           </div>
