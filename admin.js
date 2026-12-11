@@ -18,6 +18,10 @@
 //           Package Purchase, Transfer.
 //   [FIX]   RND adjustments are saved with currency RND (v15 saved USDT).
 //   Refund / approve / adjust logic is otherwise unchanged from v15.
+//   v20 (11 Dec 2026): 🎯 2X LIMIT tab — ON/OFF switch (settings/earningLimit)
+//           and the member report (Cloud Function adminEarningsReport):
+//           packages, 2X limit, referral + rank income, left / over,
+//           lapsed income and BV; filter, search, CSV download.
 //   v19 (8 Dec 2026): ⚡ AUTO PAY tab — hot wallet address + USDT/RND/BNB
 //           balances (Cloud Function adminHotWallet, key stays on the server),
 //           Auto Pay ON/OFF, per-user daily auto limit (default 50 USDT /
@@ -1199,6 +1203,12 @@ function renderDashboard() {
                         </a>
                     </li>
                     <li class="nav-item">
+                        <a class="nav-link ${currentTab === 'limit' ? 'active' : ''}" onclick="switchTab('limit')">
+                            <i class="bi bi-bullseye"></i> 2X Limit
+                            <span class="tab-count-badge" style="background:${limitSettings().enabled ? 'rgba(46,204,113,0.2);color:#2ecc71' : 'rgba(148,163,184,0.15);color:#94a3b8'};">${limitSettings().enabled ? 'ON' : 'OFF'}</span>
+                        </a>
+                    </li>
+                    <li class="nav-item">
                         <a class="nav-link ${currentTab === 'autopay' ? 'active' : ''}" onclick="switchTab('autopay')">
                             <i class="bi bi-lightning-charge"></i> Auto Pay
                             <span class="tab-count-badge" style="background:${apSettings().autoPay ? 'rgba(46,204,113,0.2);color:#2ecc71' : 'rgba(148,163,184,0.15);color:#94a3b8'};">${apSettings().autoPay ? 'ON' : 'OFF'}</span>
@@ -1243,6 +1253,7 @@ function renderDashboard() {
                 ${currentTab === 'settings' ? renderSettingsTab() : ''}
                 ${currentTab === 'email' ? renderEmailTab() : ''}
                 ${currentTab === 'autopay' ? renderAutoPayTab() : ''}
+                ${currentTab === 'limit' ? renderLimitTab() : ''}
             </div>
         </div>
     `;
@@ -2546,6 +2557,143 @@ function renderAutoPayTab() {
         </div>`;
 }
 window.loadAutoPay = loadAutoPay;
+
+// ============================================================
+// 🎯 2X EARNING LIMIT (v20) — ON/OFF + member report
+// Limit = 2 × all packages a member bought; referral commission + rank
+// rewards count. Commission above it LAPSES, rank reward above it is HELD.
+// All money decisions are made by the Cloud Functions; this tab only saves
+// settings/earningLimit and shows the report (function adminEarningsReport).
+// ============================================================
+let limitTool = { report: null, loading: false, error: '', search: '', filter: 'reached', saving: false };
+
+function limitSettings() {
+    const s = (allSettings && typeof allSettings.earningLimit === 'object' && allSettings.earningLimit) || {};
+    return { enabled: s.enabled === true, updatedAt: s.updatedAt || 0, updatedBy: s.updatedBy || '' };
+}
+function limitRerender() {
+    if (currentTab !== 'limit') return;
+    const st = captureUiState();
+    renderDashboard();
+    restoreUiState(st);
+}
+async function loadLimitReport() {
+    if (limitTool.loading) return;
+    limitTool.loading = true; limitTool.error = '';
+    limitRerender();
+    try {
+        const res = await httpsCallable(functions, 'adminEarningsReport', { timeout: 300000 })({});
+        limitTool.report = res.data || null;
+    } catch (e) {
+        const code = String(e.code || '');
+        limitTool.error = code.includes('permission') ? 'Admin only.' : `Could not load the report. Check that Functions v3.0 is deployed. (${e.message || code})`;
+    }
+    limitTool.loading = false;
+    limitRerender();
+}
+window.loadLimitReport = loadLimitReport;
+
+window.saveEarningLimit = async function (on) {
+    if (limitTool.saving) return;
+    const r = limitTool.report;
+    const msg = on
+        ? `🎯 TURN THE 2X EARNING LIMIT ON?\n\nFrom now on:\n• Referral commission above 2× a member's packages is NOT paid (lapsed).\n• Team business from purchases after a member reached the limit is not added to his team business.\n• Rank rewards above the limit are HELD until he buys a new package.\n${r ? `\nMembers already at/over the limit right now: ${r.reachedCount}\n` : '\n(Tip: load the report first to see who is affected.)\n'}\nNothing already paid is taken back. Continue?`
+        : '🎯 Turn the 2X Earning Limit OFF?\n\nCommission and rank rewards will be paid in full again (as before). Lapsed amounts are NOT paid back. Continue?';
+    if (!confirm(msg)) return;
+    limitTool.saving = true; limitRerender();
+    try {
+        const data = { enabled: !!on, multiplier: 2, updatedAt: Date.now(), updatedBy: auth.currentUser?.email || 'admin' };
+        await set(ref(db, 'settings/earningLimit'), data);
+        allSettings = { ...(allSettings || {}), earningLimit: data };
+        writeAuditLog({ type: 'earning_limit', ...data, timestamp: Date.now() });
+        showToast(`✅ 2X Earning Limit is ${on ? 'ON' : 'OFF'}.`, 'success');
+    } catch (e) {
+        showToast('❌ Could not save: ' + (e.message || e), 'error');
+    }
+    limitTool.saving = false; limitRerender();
+};
+window.limitSetFilter = function (f) { limitTool.filter = f; limitRerender(); };
+window.limitDownloadCsv = function () {
+    const rows = (limitTool.report && limitTool.report.rows) || [];
+    const head = ['UID', 'Name', 'Email', 'Packages', 'Limit', 'Referral', 'Rank', 'Earned', 'Remaining', 'Over', 'LapsedIncome', 'LapsedBV'];
+    const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const csv = [head.join(',')].concat(rows.map((r) => [r.uid, r.name, r.email, r.invested, r.limit, r.referral, r.rank, r.earned, r.remaining, r.over, r.lapsedIncome, r.lapsedBV].map(esc).join(','))).join('\n');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+    a.download = `2x-limit-report-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+};
+
+function renderLimitTab() {
+    const s = limitSettings();
+    const r = limitTool.report;
+    const m = (v) => '$' + Number(v || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const q = (document.getElementById('limitSearch')?.value ?? limitTool.search).trim().toLowerCase();
+    let rows = r ? r.rows : [];
+    if (limitTool.filter === 'reached') rows = rows.filter((x) => x.earned >= x.limit);
+    else if (limitTool.filter === 'near') rows = rows.filter((x) => x.earned < x.limit && x.earned >= x.limit * 0.8);
+    if (q) rows = rows.filter((x) => [x.name, x.email, x.uid].some((v) => String(v || '').toLowerCase().includes(q)));
+    const fbtn = (k, label) => `<button type="button" class="btn btn-sm ${limitTool.filter === k ? 'btn-success' : 'btn-outline-secondary'}" onclick="limitSetFilter('${k}')">${label}</button>`;
+    return `
+        <div class="row g-3">
+            <div class="col-lg-4">
+                <div class="card-glass h-100">
+                    <div class="card-title"><i class="bi bi-bullseye text-warning me-2"></i>2X Earning Limit
+                        <span class="${s.enabled ? 'badge-approved' : 'badge-rejected'}" style="margin-left:8px;font-size:0.72rem;">${s.enabled ? 'ON' : 'OFF'}</span></div>
+                    <div style="font-size:0.82rem;color:#aab8d4;line-height:1.55;">
+                        Limit = <b>2 × all packages</b> the member bought (refunded not counted).<br>
+                        Counted: <b>5-level referral commission + rank rewards</b>.<br>
+                        Not counted: Daily Release, Diamond Royalty, Direct Offer.<br><br>
+                        When the limit is reached:<br>
+                        • commission is <b>lapsed</b> (part that fits is paid)<br>
+                        • team business of later purchases is <b>lapsed</b> for him (upline gets it as usual)<br>
+                        • rank reward is <b>held</b> and paid after he buys a new package
+                    </div>
+                    <div class="d-flex gap-2 mt-3">
+                        <button type="button" class="btn btn-success btn-sm flex-fill" onclick="saveEarningLimit(true)" ${s.enabled || limitTool.saving ? 'disabled' : ''}><i class="bi bi-toggle-on me-1"></i>Turn ON</button>
+                        <button type="button" class="btn btn-outline-danger btn-sm flex-fill" onclick="saveEarningLimit(false)" ${!s.enabled || limitTool.saving ? 'disabled' : ''}><i class="bi bi-toggle-off me-1"></i>Turn OFF</button>
+                    </div>
+                    ${s.updatedAt ? `<div class="text-muted mt-2" style="font-size:0.72rem;">Last change ${escapeHtml(new Date(s.updatedAt).toLocaleString('en-IN'))} by ${escapeHtml(s.updatedBy)}</div>` : ''}
+                </div>
+            </div>
+            <div class="col-lg-8">
+                <div class="card-glass h-100">
+                    <div class="card-title d-flex justify-content-between align-items-center flex-wrap gap-2">
+                        <span><i class="bi bi-clipboard-data text-success me-2"></i>Member Report</span>
+                        <span class="d-flex gap-2">
+                            <button type="button" class="btn btn-outline-secondary btn-sm" onclick="loadLimitReport()" ${limitTool.loading ? 'disabled' : ''}>${limitTool.loading ? '<span class="spinner-border spinner-border-sm"></span> Loading…' : '<i class="bi bi-arrow-clockwise"></i> ' + (r ? 'Refresh' : 'Load report')}</button>
+                            ${r ? '<button type="button" class="btn btn-outline-secondary btn-sm" onclick="limitDownloadCsv()"><i class="bi bi-download"></i> CSV</button>' : ''}
+                        </span>
+                    </div>
+                    ${limitTool.error ? `<div class="alert alert-danger py-2" style="font-size:0.82rem;">${escapeHtml(limitTool.error)}</div>` : ''}
+                    ${!r && !limitTool.error ? `<div class="text-muted" style="font-size:0.85rem;">${limitTool.loading ? 'Reading all members (can take up to a minute)…' : 'Press "Load report" to see every member&#39;s packages, limit and income.'}</div>` : ''}
+                    ${r ? `
+                    <div class="row g-2 mb-3">
+                        <div class="col-4"><div style="padding:10px;border-radius:10px;background:rgba(248,113,113,0.08);text-align:center;"><div style="font-size:0.7rem;color:#8899bb;font-weight:700;">AT / OVER LIMIT</div><div style="font-weight:800;color:#f87171;font-size:1.2rem;">${r.reachedCount}</div></div></div>
+                        <div class="col-4"><div style="padding:10px;border-radius:10px;background:rgba(251,191,36,0.08);text-align:center;"><div style="font-size:0.7rem;color:#8899bb;font-weight:700;">NEAR (80%+)</div><div style="font-weight:800;color:#fbbf24;font-size:1.2rem;">${r.near}</div></div></div>
+                        <div class="col-4"><div style="padding:10px;border-radius:10px;background:rgba(46,204,113,0.08);text-align:center;"><div style="font-size:0.7rem;color:#8899bb;font-weight:700;">MEMBERS</div><div style="font-weight:800;color:#34d399;font-size:1.2rem;">${r.members}</div></div></div>
+                    </div>
+                    <div class="d-flex gap-2 flex-wrap mb-2">
+                        ${fbtn('reached', 'At / over limit')}${fbtn('near', 'Near limit')}${fbtn('all', 'All')}
+                        <input type="search" id="limitSearch" class="form-control form-control-custom form-control-sm" style="max-width:240px" placeholder="Search name / email / ID" value="${escapeAttr(limitTool.search)}" oninput="limitTool.search=this.value;limitRerender()">
+                    </div>
+                    <div class="table-responsive" style="max-height:520px;overflow:auto;"><table class="table table-custom" style="font-size:0.78rem;">
+                        <thead><tr><th>Member</th><th>Packages</th><th>Limit (2X)</th><th>Referral</th><th>Rank</th><th>Earned</th><th>Left / Over</th><th>Lapsed</th></tr></thead>
+                        <tbody>${rows.length ? rows.map((x) => `<tr>
+                            <td><strong>${escapeHtml(x.name || '—')}</strong><br><small style="color:#556688;">${escapeHtml(x.email || x.uid)}</small></td>
+                            <td>${m(x.invested)}</td><td>${m(x.limit)}</td><td>${m(x.referral)}</td><td>${m(x.rank)}</td>
+                            <td><b>${m(x.earned)}</b></td>
+                            <td>${x.over > 0 ? `<span style="color:#f87171;font-weight:700;">+${m(x.over)} over</span>` : `<span style="color:#34d399;">${m(x.remaining)} left</span>`}</td>
+                            <td style="color:#fbbf24;">${x.lapsedIncome > 0 || x.lapsedBV > 0 ? `${m(x.lapsedIncome)}<br><small>BV ${m(x.lapsedBV)}</small>` : '—'}</td>
+                        </tr>`).join('') : '<tr><td colspan="8" class="text-muted text-center">No members in this list.</td></tr>'}</tbody>
+                    </table></div>
+                    <div class="text-muted mt-1" style="font-size:0.72rem;">Income before the limit started is taken from each member's commission records and rank rewards. Members "over" the limit simply get no more commission until they buy a new package — nothing is taken back.</div>` : ''}
+                </div>
+            </div>
+        </div>`;
+}
+window.limitRerender = limitRerender;
+window.limitTool = limitTool;
 
 // ============================================================
 // SWITCH TAB
