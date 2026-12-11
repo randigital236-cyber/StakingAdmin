@@ -18,6 +18,10 @@
 //           Package Purchase, Transfer.
 //   [FIX]   RND adjustments are saved with currency RND (v15 saved USDT).
 //   Refund / approve / adjust logic is otherwise unchanged from v15.
+//   v22 (11 Dec 2026): 🔒 FIXED WALLET tab — every 6M/12M Fixed package (fixedIndex),
+//           filters Ready / Waiting / Completed, search, select, release any %
+//           (Fixed Wallet → RND Wallet) via function adminFixedRelease (v3.2),
+//           release history, CSV. Members never see the schedule.
 //   v21 (11 Dec 2026): ⚙️ BUSINESS SETTINGS (tab renamed from "2X Limit")
 //           • Earning limit multiplier 1X–6X (settings/earningLimit/multiplier)
 //           • Referral commission 1–10 levels, any % per level
@@ -1214,6 +1218,12 @@ function renderDashboard() {
                         </a>
                     </li>
                     <li class="nav-item">
+                        <a class="nav-link ${currentTab === 'fixed' ? 'active' : ''}" onclick="switchTab('fixed')">
+                            <i class="bi bi-safe"></i> Fixed Wallet
+                            ${fixedTool.data && fixedTool.data.totals.matured > 0 ? `<span class="tab-count-badge pending">${fixedTool.data.totals.matured}</span>` : ''}
+                        </a>
+                    </li>
+                    <li class="nav-item">
                         <a class="nav-link ${currentTab === 'autopay' ? 'active' : ''}" onclick="switchTab('autopay')">
                             <i class="bi bi-lightning-charge"></i> Auto Pay
                             <span class="tab-count-badge" style="background:${apSettings().autoPay ? 'rgba(46,204,113,0.2);color:#2ecc71' : 'rgba(148,163,184,0.15);color:#94a3b8'};">${apSettings().autoPay ? 'ON' : 'OFF'}</span>
@@ -1259,6 +1269,7 @@ function renderDashboard() {
                 ${currentTab === 'email' ? renderEmailTab() : ''}
                 ${currentTab === 'autopay' ? renderAutoPayTab() : ''}
                 ${currentTab === 'limit' ? renderLimitTab() : ''}
+                ${currentTab === 'fixed' ? renderFixedTab() : ''}
             </div>
         </div>
     `;
@@ -2845,12 +2856,174 @@ window.limitRerender = limitRerender;
 window.limitTool = limitTool;
 
 // ============================================================
+// 🔒 FIXED WALLET (v22) — admin releases Fixed packages after maturity
+// All money moves on the server (adminFixedRelease). This tab only lists
+// and sends the admin's choice (which packages, what %).
+// ============================================================
+let fixedTool = { data: null, loading: false, error: '', filter: 'ready', search: '', selected: new Set(), percent: '', busy: false, last: null, history: null };
+function fixedRerender() {
+    if (currentTab !== 'fixed') return;
+    const st = captureUiState();
+    renderDashboard();
+    restoreUiState(st);
+}
+async function loadFixed() {
+    if (fixedTool.loading) return;
+    fixedTool.loading = true; fixedTool.error = ''; fixedRerender();
+    try {
+        const res = await httpsCallable(functions, 'adminFixedRelease', { timeout: 120000 })({ action: 'list' });
+        fixedTool.data = res.data || null;
+        const ok = new Set((fixedTool.data?.rows || []).filter(fxReady).map((r) => r.key));
+        fixedTool.selected = new Set([...fixedTool.selected].filter((k) => ok.has(k)));
+    } catch (e) {
+        const code = String(e.code || '');
+        fixedTool.error = code.includes('permission') ? 'Admin only.' : `Could not load. Check that Functions v3.2 is deployed. (${e.message || code})`;
+    }
+    try {
+        const h = await get(query(ref(db, 'admin/fixedReleases'), orderByChild('at'), limitToLast(15)));
+        fixedTool.history = h.exists() ? Object.entries(h.val()).map(([id, v]) => ({ id, ...v })).filter((v) => v.at).sort((a, b) => b.at - a.at) : [];
+    } catch (e) { fixedTool.history = []; }
+    fixedTool.loading = false; fixedRerender();
+}
+window.loadFixed = loadFixed;
+const fxReady = (r) => r.matured && r.status !== 'completed' && r.remainingRND > 0;
+function fxRows() {
+    const rows = (fixedTool.data && fixedTool.data.rows) || [];
+    const q = (document.getElementById('fixedSearch')?.value ?? fixedTool.search).trim().toLowerCase();
+    let out = rows;
+    if (fixedTool.filter === 'ready') out = rows.filter(fxReady);
+    else if (fixedTool.filter === 'waiting') out = rows.filter((r) => !r.matured && r.status !== 'completed');
+    else if (fixedTool.filter === 'done') out = rows.filter((r) => r.status === 'completed' || r.remainingRND <= 0);
+    if (q) out = out.filter((r) => [r.name, r.email, r.uid, r.packageId, r.planName].some((v) => String(v || '').toLowerCase().includes(q)));
+    return out;
+}
+function fxPreview() {
+    const p = Number(fixedTool.percent);
+    if (!(p > 0 && p <= 100)) return { p: 0, total: 0, n: 0 };
+    const rows = ((fixedTool.data && fixedTool.data.rows) || []).filter((r) => fixedTool.selected.has(r.key) && fxReady(r));
+    const total = rows.reduce((a, r) => a + Math.min(r.totalRND * p / 100, r.remainingRND), 0);
+    return { p, total, n: rows.length };
+}
+window.fixedSetFilter = function (f) { fixedTool.filter = f; fixedRerender(); };
+window.fixedToggle = function (key, on) { on ? fixedTool.selected.add(key) : fixedTool.selected.delete(key); fixedRerender(); };
+window.fixedSelectAll = function (on) {
+    const vis = fxRows().filter(fxReady).map((r) => r.key);
+    vis.forEach((k) => (on ? fixedTool.selected.add(k) : fixedTool.selected.delete(k)));
+    fixedRerender();
+};
+window.fixedSetPercent = function (v) { fixedTool.percent = String(v); fixedRerender(); };
+window.fixedRelease = async function () {
+    if (fixedTool.busy) return;
+    const pv = fxPreview();
+    if (!pv.p) { showToast('❌ Enter a % between 0.01 and 100.', 'error'); return; }
+    if (!pv.n) { showToast('❌ Select at least one READY package.', 'error'); return; }
+    const fmt = (v) => Number(v).toLocaleString('en-US', { maximumFractionDigits: 4 });
+    const msg = `🔒 RELEASE FROM FIXED WALLET?\n\n${pv.p}% of each package's total RND\nPackages: ${pv.n}\nTotal: ${fmt(pv.total)} RND\n\nFixed Wallet → RND Wallet. This cannot be undone.\n(Never more than what is left in a package.)\n\nContinue?`;
+    if (!confirm(msg)) return;
+    fixedTool.busy = true; fixedRerender();
+    const requestId = 'fx' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+    try {
+        const res = await httpsCallable(functions, 'adminFixedRelease', { timeout: 300000 })({ action: 'release', percent: pv.p, keys: [...fixedTool.selected], requestId });
+        const d = res.data || {};
+        fixedTool.last = d;
+        writeAuditLog({ type: 'fixed_release', requestId, percent: pv.p, released: d.released || 0, totalRND: d.totalRND || 0, failed: d.failed || 0, timestamp: Date.now() });
+        showToast(`✅ Released ${fmt(d.totalRND || 0)} RND to ${d.released || 0} package(s)${d.failed ? ` — ${d.failed} skipped` : ''}.`, d.failed ? 'warning' : 'success');
+        fixedTool.selected = new Set();
+    } catch (e) {
+        showToast('❌ Release failed: ' + (e.message || e) + ' — press Refresh, then check before trying again.', 'error');
+    }
+    fixedTool.busy = false;
+    await loadFixed();
+};
+window.fixedDownloadCsv = function () {
+    const rows = (fixedTool.data && fixedTool.data.rows) || [];
+    const head = ['UID', 'Name', 'Email', 'Plan', 'PackageID', 'USDT', 'TotalRND', 'ReleasedRND', 'RemainingRND', 'Released%', 'Purchased', 'Maturity', 'Status'];
+    const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const csv = [head.join(',')].concat(rows.map((r) => [r.uid, r.name, r.email, r.planName, r.packageId, r.usdtAmount, r.totalRND, r.releasedRND, r.remainingRND, r.releasedPercent,
+        r.purchaseDate ? new Date(r.purchaseDate).toISOString().slice(0, 10) : '', r.maturityDate, fxReady(r) ? 'ready' : (r.status === 'completed' ? 'completed' : 'waiting')].map(esc).join(','))).join('\n');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+    a.download = `fixed-wallet-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+};
+function renderFixedTab() {
+    const d = fixedTool.data;
+    const t = d ? d.totals : null;
+    const n = (v) => Number(v || 0).toLocaleString('en-US', { maximumFractionDigits: 2 });
+    const rows = d ? fxRows() : [];
+    const pv = fxPreview();
+    const allRows = (d && d.rows) || [];
+    const cnt = { ready: allRows.filter(fxReady).length, waiting: allRows.filter((r) => !r.matured && r.status !== 'completed').length, done: allRows.filter((r) => r.status === 'completed' || r.remainingRND <= 0).length, all: allRows.length };
+    const fbtn = (k, label) => `<button type="button" class="btn btn-sm ${fixedTool.filter === k ? 'btn-success' : 'btn-outline-secondary'}" onclick="fixedSetFilter('${k}')">${label} (${cnt[k]})</button>`;
+    const visReady = rows.filter(fxReady);
+    const allSel = visReady.length > 0 && visReady.every((r) => fixedTool.selected.has(r.key));
+    const box = (label, v, color) => `<div class="col-6 col-md-3"><div style="padding:10px;border-radius:10px;background:rgba(255,255,255,0.03);text-align:center;"><div style="font-size:0.7rem;color:#8899bb;font-weight:700;">${label}</div><div style="font-weight:800;color:${color};font-size:1.1rem;">${v}</div></div></div>`;
+    return `
+        <div class="card-glass">
+            <div class="card-title d-flex justify-content-between align-items-center flex-wrap gap-2">
+                <span><i class="bi bi-safe text-warning me-2"></i>Fixed Wallet — Release to RND Wallet</span>
+                <span class="d-flex gap-2">
+                    <button type="button" class="btn btn-outline-secondary btn-sm" onclick="loadFixed()" ${fixedTool.loading ? 'disabled' : ''}>${fixedTool.loading ? '<span class="spinner-border spinner-border-sm"></span> Loading…' : '<i class="bi bi-arrow-clockwise"></i> Refresh'}</button>
+                    ${d ? '<button type="button" class="btn btn-outline-secondary btn-sm" onclick="fixedDownloadCsv()"><i class="bi bi-download"></i> CSV</button>' : ''}
+                </span>
+            </div>
+            <div style="font-size:0.8rem;color:#aab8d4;line-height:1.5;" class="mb-2">
+                6 Months Fixed (40%) and 12 Months Fixed (100%). All RND sits in the member's Fixed Wallet. After the maturity date choose packages and a % of their total RND (e.g. 100, 50, 20, 10) and press Release. Members do not see any schedule.
+            </div>
+            ${fixedTool.error ? `<div class="alert alert-danger py-2" style="font-size:0.82rem;">${escapeHtml(fixedTool.error)}</div>` : ''}
+            ${!d && !fixedTool.error ? `<div class="text-muted" style="font-size:0.85rem;">${fixedTool.loading ? 'Loading Fixed packages…' : 'Press Refresh to load.'}</div>` : ''}
+            ${d ? `
+            <div class="row g-2 mb-3">
+                ${box('READY NOW', cnt.ready, '#fbbf24')}${box('READY RND LEFT', n(t.maturedRemainingRND), '#fbbf24')}
+                ${box('IN FIXED WALLETS', n(t.remainingRND) + ' RND', '#60a5fa')}${box('RELEASED SO FAR', n(t.releasedRND) + ' RND', '#34d399')}
+            </div>
+            <div style="padding:12px;border-radius:12px;background:rgba(251,191,36,0.06);border:1px solid rgba(251,191,36,0.2);" class="mb-3">
+                <div class="d-flex flex-wrap gap-2 align-items-center">
+                    <label for="fixedPct" style="font-size:0.8rem;font-weight:700;color:#fbbf24;">Release %</label>
+                    <input id="fixedPct" type="number" min="0.01" max="100" step="0.01" inputmode="decimal" class="form-control form-control-custom form-control-sm" style="max-width:110px" value="${escapeAttr(fixedTool.percent)}" placeholder="e.g. 20" onchange="fixedSetPercent(this.value)">
+                    ${[10, 20, 25, 50, 100].map((v) => `<button type="button" class="btn btn-sm ${Number(fixedTool.percent) === v ? 'btn-warning' : 'btn-outline-warning'}" onclick="fixedSetPercent(${v})">${v}%</button>`).join('')}
+                </div>
+                <div class="d-flex flex-wrap gap-2 align-items-center mt-2">
+                    <span style="font-size:0.82rem;">Selected: <b>${pv.n || [...fixedTool.selected].length}</b> package(s)${pv.p ? ` · will release <b style="color:#fbbf24;">${n(pv.total)} RND</b>` : ''}</span>
+                    <button type="button" class="btn btn-warning btn-sm ms-auto" onclick="fixedRelease()" ${fixedTool.busy || !pv.n || !pv.p ? 'disabled' : ''}>${fixedTool.busy ? '<span class="spinner-border spinner-border-sm"></span> Releasing…' : '<i class="bi bi-box-arrow-up-right me-1"></i>Release'}</button>
+                </div>
+                ${fixedTool.last ? `<div class="mt-2" style="font-size:0.76rem;color:#aab8d4;">Last release: ${fixedTool.last.percent}% · ${n(fixedTool.last.totalRND)} RND to ${fixedTool.last.released} package(s)${fixedTool.last.failed ? ` · ${fixedTool.last.failed} skipped: ${escapeHtml(Object.values(fixedTool.last.results || {}).filter((r) => !r.ok).map((r) => r.reason).slice(0, 3).join('; '))}` : ''}</div>` : ''}
+            </div>
+            <div class="d-flex gap-2 flex-wrap mb-2">
+                ${fbtn('ready', 'Ready')}${fbtn('waiting', 'Waiting')}${fbtn('done', 'Completed')}${fbtn('all', 'All')}
+                <input type="search" id="fixedSearch" class="form-control form-control-custom form-control-sm" style="max-width:240px" placeholder="Search name / email / ID" value="${escapeAttr(fixedTool.search)}" oninput="fixedTool.search=this.value;fixedRerender()">
+            </div>
+            <div class="table-responsive" style="max-height:520px;overflow:auto;"><table class="table table-custom" style="font-size:0.78rem;">
+                <thead><tr><th><input type="checkbox" aria-label="Select all ready" ${allSel ? 'checked' : ''} ${visReady.length ? '' : 'disabled'} onchange="fixedSelectAll(this.checked)"></th><th>Member</th><th>Plan</th><th>Paid</th><th>Total RND</th><th>Released</th><th>Left</th><th>Maturity</th></tr></thead>
+                <tbody>${rows.length ? rows.map((r) => `<tr>
+                    <td>${fxReady(r) ? `<input type="checkbox" aria-label="Select" ${fixedTool.selected.has(r.key) ? 'checked' : ''} onchange="fixedToggle('${escapeAttr(r.key)}', this.checked)">` : ''}</td>
+                    <td><strong>${escapeHtml(r.name || '—')}</strong><br><small style="color:#556688;">${escapeHtml(r.email || r.uid)}</small></td>
+                    <td>${escapeHtml(r.planName || '')}</td>
+                    <td>$${n(r.usdtAmount)}</td>
+                    <td>${n(r.totalRND)}</td>
+                    <td>${n(r.releasedRND)} <small style="color:#8899bb;">(${r.releasedPercent}%)</small></td>
+                    <td><b>${n(r.remainingRND)}</b></td>
+                    <td>${escapeHtml(r.maturityDate)}<br>${fxReady(r) ? '<span style="color:#fbbf24;font-weight:700;">Ready</span>' : (r.status === 'completed' || r.remainingRND <= 0 ? '<span style="color:#34d399;">Completed</span>' : '<span style="color:#8899bb;">Waiting</span>')}</td>
+                </tr>`).join('') : '<tr><td colspan="8" class="text-muted text-center">No packages in this list.</td></tr>'}</tbody>
+            </table></div>
+            <div class="card-title mt-3" style="font-size:0.9rem;"><i class="bi bi-clock-history me-2"></i>Release history (last 15)</div>
+            ${fixedTool.history && fixedTool.history.length ? `<div class="table-responsive"><table class="table table-custom" style="font-size:0.76rem;">
+                <thead><tr><th>Date</th><th>%</th><th>Packages</th><th>RND</th><th>By</th></tr></thead>
+                <tbody>${fixedTool.history.map((h) => `<tr><td>${escapeHtml(new Date(h.at).toLocaleString('en-IN'))}</td><td>${Number(h.percent || 0)}%</td><td>${Number(h.released || 0)} / ${Number(h.requested || 0)}</td><td>${n(h.totalRND)}</td><td>${escapeHtml(h.by || '')}</td></tr>`).join('')}</tbody></table></div>` : '<div class="text-muted" style="font-size:0.8rem;">No releases yet.</div>'}
+            ` : ''}
+        </div>`;
+}
+window.fixedTool = fixedTool;
+window.fixedRerender = fixedRerender;
+
+// ============================================================
 // SWITCH TAB
 // ============================================================
 window.switchTab = function(tab) {
     currentTab = tab;
     if (tab === 'email' && emailTool.logs === null && !emailTool.logsLoading) loadEmailLogs();
     if (tab === 'autopay' && !autoPay.loading) setTimeout(loadAutoPay, 0);
+    if (tab === 'fixed' && !fixedTool.loading && !fixedTool.data) setTimeout(loadFixed, 0);
     if (tab !== 'users') {
         mobileAdjustUser = null;
     }
