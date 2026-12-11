@@ -18,6 +18,11 @@
 //           Package Purchase, Transfer.
 //   [FIX]   RND adjustments are saved with currency RND (v15 saved USDT).
 //   Refund / approve / adjust logic is otherwise unchanged from v15.
+//   v23 (12 Dec 2026): Fixed Wallet tab — "Old 6 Months Fixed" box: find the
+//           6M Fixed packages bought before the Fixed Wallet (they still
+//           auto-release on maturity day) and MOVE chosen ones to the Fixed
+//           Wallet (Locked RND → Fixed Wallet, same RND) so they are released
+//           by admin % like new ones. Server: adminFixedRelease listOld/moveOld (v3.3).
 //   v22 (11 Dec 2026): 🔒 FIXED WALLET tab — every 6M/12M Fixed package (fixedIndex),
 //           filters Ready / Waiting / Completed, search, select, release any %
 //           (Fixed Wallet → RND Wallet) via function adminFixedRelease (v3.2),
@@ -2860,7 +2865,7 @@ window.limitTool = limitTool;
 // All money moves on the server (adminFixedRelease). This tab only lists
 // and sends the admin's choice (which packages, what %).
 // ============================================================
-let fixedTool = { data: null, loading: false, error: '', filter: 'ready', search: '', selected: new Set(), percent: '', busy: false, last: null, history: null };
+let fixedTool = { old: null, oldLoading: false, oldSel: new Set(), oldBusy: false, oldErr: '', data: null, loading: false, error: '', filter: 'ready', search: '', selected: new Set(), percent: '', busy: false, last: null, history: null };
 function fixedRerender() {
     if (currentTab !== 'fixed') return;
     const st = captureUiState();
@@ -2935,6 +2940,70 @@ window.fixedRelease = async function () {
     fixedTool.busy = false;
     await loadFixed();
 };
+window.fixedFindOld = async function () {
+    if (fixedTool.oldLoading) return;
+    fixedTool.oldLoading = true; fixedTool.oldErr = ''; fixedRerender();
+    try {
+        const r = await httpsCallable(functions, 'adminFixedRelease', { timeout: 300000 })({ action: 'listOld' });
+        fixedTool.old = r.data || { rows: [], totalRND: 0 };
+        fixedTool.oldSel = new Set();
+    } catch (e) {
+        fixedTool.oldErr = 'Could not load: ' + (e.message || e.code || e) + ' (needs Functions v3.3)';
+    }
+    fixedTool.oldLoading = false; fixedRerender();
+};
+window.fixedOldToggle = function (key, on) { on ? fixedTool.oldSel.add(key) : fixedTool.oldSel.delete(key); fixedRerender(); };
+window.fixedOldAll = function (on) { ((fixedTool.old && fixedTool.old.rows) || []).forEach((r) => (on ? fixedTool.oldSel.add(r.key) : fixedTool.oldSel.delete(r.key))); fixedRerender(); };
+window.fixedMoveOld = async function () {
+    if (fixedTool.oldBusy || !fixedTool.oldSel.size) return;
+    const rows = ((fixedTool.old && fixedTool.old.rows) || []).filter((r) => fixedTool.oldSel.has(r.key));
+    const tot = rows.reduce((a, r) => a + Number(r.remainingRND || 0), 0);
+    if (!confirm(`🔒 MOVE ${rows.length} OLD 6 MONTHS FIXED PACKAGE(S) TO THE FIXED WALLET?\n\nTotal ${tot.toLocaleString('en-US', { maximumFractionDigits: 4 })} RND: Locked RND → Fixed Wallet (same RND, nothing added or removed).\n\nAfter this they are NOT released automatically on the maturity day any more — you release them from this tab (any %), like new Fixed packages.\n\nThis cannot be undone. Continue?`)) return;
+    fixedTool.oldBusy = true; fixedRerender();
+    try {
+        const r = await httpsCallable(functions, 'adminFixedRelease', { timeout: 300000 })({ action: 'moveOld', keys: [...fixedTool.oldSel] });
+        const d = r.data || {};
+        writeAuditLog({ type: 'fixed_move_old', moved: d.moved || 0, totalRND: d.totalRND || 0, failed: d.failed || 0, timestamp: Date.now() });
+        showToast(`✅ Moved ${d.moved || 0} package(s), ${Number(d.totalRND || 0).toLocaleString('en-US', { maximumFractionDigits: 4 })} RND to Fixed Wallets${d.failed ? ` — ${d.failed} skipped` : ''}.`, d.failed ? 'warning' : 'success');
+    } catch (e) {
+        showToast('❌ Move failed: ' + (e.message || e) + ' — press Find again, then check.', 'error');
+    }
+    fixedTool.oldBusy = false;
+    fixedTool.old = null; fixedTool.oldSel = new Set();
+    await loadFixed();
+    await window.fixedFindOld();
+};
+function renderFixedOld() {
+    const o = fixedTool.old;
+    const n = (v) => Number(v || 0).toLocaleString('en-US', { maximumFractionDigits: 2 });
+    const rows = (o && o.rows) || [];
+    const allSel = rows.length > 0 && rows.every((r) => fixedTool.oldSel.has(r.key));
+    return `
+        <div class="card-glass mt-3">
+            <div class="card-title d-flex justify-content-between align-items-center flex-wrap gap-2">
+                <span><i class="bi bi-hourglass-split text-info me-2"></i>Old 6 Months Fixed (before Fixed Wallet)</span>
+                <button type="button" class="btn btn-outline-secondary btn-sm" onclick="fixedFindOld()" ${fixedTool.oldLoading ? 'disabled' : ''}>${fixedTool.oldLoading ? '<span class="spinner-border spinner-border-sm"></span> Searching…' : '<i class="bi bi-search"></i> ' + (o ? 'Search again' : 'Find old packages')}</button>
+            </div>
+            <div style="font-size:0.8rem;color:#aab8d4;line-height:1.5;" class="mb-2">
+                6 Months Fixed packages bought before 11 Dec 2026 still release ALL RND automatically on their maturity day.
+                If you want to control them too, select them and press <b>Move to Fixed Wallet</b>. Optional — if you do nothing, they keep the old rule.
+            </div>
+            ${fixedTool.oldErr ? `<div class="alert alert-danger py-2" style="font-size:0.82rem;">${escapeHtml(fixedTool.oldErr)}</div>` : ''}
+            ${o ? (rows.length ? `
+            <div class="d-flex flex-wrap gap-2 align-items-center mb-2">
+                <span style="font-size:0.82rem;">Found <b>${rows.length}</b> package(s) • <b>${n(o.totalRND)} RND</b> • selected ${fixedTool.oldSel.size}</span>
+                <button type="button" class="btn btn-info btn-sm ms-auto" onclick="fixedMoveOld()" ${fixedTool.oldBusy || !fixedTool.oldSel.size ? 'disabled' : ''}>${fixedTool.oldBusy ? '<span class="spinner-border spinner-border-sm"></span> Moving…' : '<i class="bi bi-arrow-right-circle me-1"></i>Move to Fixed Wallet'}</button>
+            </div>
+            <div class="table-responsive" style="max-height:360px;overflow:auto;"><table class="table table-custom" style="font-size:0.78rem;">
+                <thead><tr><th><input type="checkbox" aria-label="Select all old" ${allSel ? 'checked' : ''} onchange="fixedOldAll(this.checked)"></th><th>Member</th><th>Plan</th><th>Paid</th><th>Locked RND</th><th>Maturity</th></tr></thead>
+                <tbody>${rows.map((r) => `<tr>
+                    <td><input type="checkbox" aria-label="Select" ${fixedTool.oldSel.has(r.key) ? 'checked' : ''} onchange="fixedOldToggle('${escapeAttr(r.key)}', this.checked)"></td>
+                    <td><strong>${escapeHtml(r.name || '—')}</strong><br><small style="color:#556688;">${escapeHtml(r.email || r.uid)}</small></td>
+                    <td>${escapeHtml(r.planName || '')}</td><td>$${n(r.usdtAmount)}</td><td><b>${n(r.remainingRND)}</b></td><td>${escapeHtml(r.maturityDate || '—')}</td>
+                </tr>`).join('')}</tbody>
+            </table></div>` : '<div class="text-muted" style="font-size:0.82rem;">No old 6 Months Fixed packages left — nothing to move.</div>') : ''}
+        </div>`;
+}
 window.fixedDownloadCsv = function () {
     const rows = (fixedTool.data && fixedTool.data.rows) || [];
     const head = ['UID', 'Name', 'Email', 'Plan', 'PackageID', 'USDT', 'TotalRND', 'ReleasedRND', 'RemainingRND', 'Released%', 'Purchased', 'Maturity', 'Status'];
@@ -3011,7 +3080,8 @@ function renderFixedTab() {
                 <thead><tr><th>Date</th><th>%</th><th>Packages</th><th>RND</th><th>By</th></tr></thead>
                 <tbody>${fixedTool.history.map((h) => `<tr><td>${escapeHtml(new Date(h.at).toLocaleString('en-IN'))}</td><td>${Number(h.percent || 0)}%</td><td>${Number(h.released || 0)} / ${Number(h.requested || 0)}</td><td>${n(h.totalRND)}</td><td>${escapeHtml(h.by || '')}</td></tr>`).join('')}</tbody></table></div>` : '<div class="text-muted" style="font-size:0.8rem;">No releases yet.</div>'}
             ` : ''}
-        </div>`;
+        </div>
+        ${renderFixedOld()}`;
 }
 window.fixedTool = fixedTool;
 window.fixedRerender = fixedRerender;
