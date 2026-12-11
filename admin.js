@@ -18,6 +18,11 @@
 //           Package Purchase, Transfer.
 //   [FIX]   RND adjustments are saved with currency RND (v15 saved USDT).
 //   Refund / approve / adjust logic is otherwise unchanged from v15.
+//   v21 (11 Dec 2026): ⚙️ BUSINESS SETTINGS (tab renamed from "2X Limit")
+//           • Earning limit multiplier 1X–6X (settings/earningLimit/multiplier)
+//           • Referral commission 1–10 levels, any % per level
+//             (settings/commission/levels, default 8/4/2/1/1). Needs Functions v3.1.
+//           • Labels show the chosen multiplier (3X, 5X …) instead of fixed "2X".
 //   v20 (11 Dec 2026): 🎯 2X LIMIT tab — ON/OFF switch (settings/earningLimit)
 //           and the member report (Cloud Function adminEarningsReport):
 //           packages, 2X limit, referral + rank income, left / over,
@@ -1204,8 +1209,8 @@ function renderDashboard() {
                     </li>
                     <li class="nav-item">
                         <a class="nav-link ${currentTab === 'limit' ? 'active' : ''}" onclick="switchTab('limit')">
-                            <i class="bi bi-bullseye"></i> 2X Limit
-                            <span class="tab-count-badge" style="background:${limitSettings().enabled ? 'rgba(46,204,113,0.2);color:#2ecc71' : 'rgba(148,163,184,0.15);color:#94a3b8'};">${limitSettings().enabled ? 'ON' : 'OFF'}</span>
+                            <i class="bi bi-sliders"></i> Business Settings
+                            <span class="tab-count-badge" style="background:${limitSettings().enabled ? 'rgba(46,204,113,0.2);color:#2ecc71' : 'rgba(148,163,184,0.15);color:#94a3b8'};">${limitSettings().enabled ? limX() + ' ON' : 'OFF'}</span>
                         </a>
                     </li>
                     <li class="nav-item">
@@ -2569,8 +2574,104 @@ let limitTool = { report: null, loading: false, error: '', search: '', filter: '
 
 function limitSettings() {
     const s = (allSettings && typeof allSettings.earningLimit === 'object' && allSettings.earningLimit) || {};
-    return { enabled: s.enabled === true, updatedAt: s.updatedAt || 0, updatedBy: s.updatedBy || '' };
+    const mu = Number(s.multiplier);
+    return { enabled: s.enabled === true, multiplier: Number.isFinite(mu) && mu >= 1 && mu <= 6 ? mu : 2, updatedAt: s.updatedAt || 0, updatedBy: s.updatedBy || '' };
 }
+const limX = () => limitSettings().multiplier + 'X';
+
+// ---------- Referral commission levels (settings/commission) ----------
+// Same checks as the server (lib/settings.js): 1–10 levels, 0–50% each,
+// total above 0 and at most 60%. Anything else → the server uses 8/4/2/1/1.
+const COMM_DEFAULT = [8, 4, 2, 1, 1];
+const COMM_MAX_LEVELS = 10, COMM_MAX_EACH = 50, COMM_MAX_TOTAL = 60;
+function commSaved() {
+    const c = (allSettings && typeof allSettings.commission === 'object' && allSettings.commission) || {};
+    let lv = c.levels;
+    if (lv && !Array.isArray(lv) && typeof lv === 'object') lv = Object.keys(lv).sort((a, b) => a - b).map((k) => lv[k]);
+    const ok = Array.isArray(lv) && commCheck(lv.map(Number)) === '';
+    return { levels: ok ? lv.map(Number) : COMM_DEFAULT.slice(), custom: ok, updatedAt: c.updatedAt || 0, updatedBy: c.updatedBy || '' };
+}
+function commCheck(arr) {
+    if (!arr.length) return 'Add at least 1 level.';
+    if (arr.length > COMM_MAX_LEVELS) return `Maximum ${COMM_MAX_LEVELS} levels.`;
+    for (let i = 0; i < arr.length; i++) {
+        const v = arr[i];
+        if (!Number.isFinite(v) || v < 0) return `Level ${i + 1}: enter a number (0 or more).`;
+        if (v > COMM_MAX_EACH) return `Level ${i + 1}: maximum ${COMM_MAX_EACH}%.`;
+    }
+    const t = arr.reduce((a, v) => a + v, 0);
+    if (!(t > 0)) return 'Total must be more than 0%.';
+    if (t > COMM_MAX_TOTAL + 1e-9) return `Total is ${+t.toFixed(4)}% — maximum ${COMM_MAX_TOTAL}%.`;
+    return '';
+}
+let commEdit = null;   // working copy while editing (array of strings)
+function commDraft() { return commEdit || commSaved().levels.map(String); }
+function commReadInputs() {
+    const d = commDraft().slice();
+    d.forEach((_, i) => { const el = document.getElementById('commLv' + i); if (el) d[i] = el.value; });
+    commEdit = d;
+}
+window.commInput = function () {
+    commReadInputs();
+    const arr = commEdit.map((v) => v === '' ? NaN : Number(v));
+    const t = arr.reduce((a, v) => a + (Number.isFinite(v) ? v : 0), 0);
+    const err = commCheck(arr);
+    const te = document.getElementById('commTotal'); if (te) { te.textContent = (+t.toFixed(4)) + '%'; te.style.color = err ? '#f87171' : '#34d399'; }
+    const ee = document.getElementById('commErr'); if (ee) ee.textContent = err;
+    const ex = document.getElementById('commEx'); if (ex) ex.innerHTML = commExample(arr);
+};
+function commExample(arr) {
+    return arr.map((v, i) => Number.isFinite(v) ? `L${i + 1}: $${(100 * v / 100).toFixed(2)}` : `L${i + 1}: ?`).join(' · ');
+}
+window.commAddLevel = function () { commReadInputs(); if (commEdit.length < COMM_MAX_LEVELS) commEdit.push('0'); limitRerender(); };
+window.commRemoveLevel = function () { commReadInputs(); if (commEdit.length > 1) commEdit.pop(); limitRerender(); };
+window.commReset = function () { commEdit = null; limitRerender(); };
+window.commUseDefault = function () { commEdit = COMM_DEFAULT.map(String); limitRerender(); };
+window.saveCommission = async function () {
+    if (limitTool.saving) return;
+    commReadInputs();
+    const arr = commEdit.map((v) => v === '' ? NaN : Number(v));
+    const err = commCheck(arr);
+    if (err) { showToast('❌ ' + err, 'error'); return; }
+    const old = commSaved().levels;
+    const t = +arr.reduce((a, v) => a + v, 0).toFixed(4);
+    const msg = `💰 SAVE REFERRAL COMMISSION LEVELS?\n\nNow:  ${old.map((v, i) => `L${i + 1} ${v}%`).join(', ')}\nNew:  ${arr.map((v, i) => `L${i + 1} ${v}%`).join(', ')}\nTotal: ${t}%  (${arr.length} levels)\n\n• Applies to packages bought AFTER saving.\n• Packages already bought keep their old %.\n• Team business is counted on the same ${arr.length} levels.\n\nContinue?`;
+    if (!confirm(msg)) return;
+    limitTool.saving = true; limitRerender();
+    try {
+        const data = { levels: arr, updatedAt: Date.now(), updatedBy: auth.currentUser?.email || 'admin' };
+        await set(ref(db, 'settings/commission'), data);
+        allSettings = { ...(allSettings || {}), commission: data };
+        writeAuditLog({ type: 'commission_levels', old, levels: arr, total: t, updatedBy: data.updatedBy, timestamp: Date.now() });
+        commEdit = null;
+        showToast(`✅ Commission saved: ${arr.length} levels, total ${t}%.`, 'success');
+    } catch (e) {
+        showToast('❌ Could not save: ' + (e.message || e), 'error');
+    }
+    limitTool.saving = false; limitRerender();
+};
+
+window.saveLimitMultiplier = async function () {
+    if (limitTool.saving) return;
+    const s = limitSettings();
+    const v = Number(document.getElementById('limitMult')?.value);
+    if (!Number.isFinite(v) || v < 1 || v > 6) { showToast('❌ Choose 1X to 6X.', 'error'); return; }
+    if (v === s.multiplier) { showToast('Already ' + v + 'X.', 'info'); return; }
+    const msg = `🎯 CHANGE EARNING LIMIT TO ${v}X?\n\nA member with $100 of packages can earn up to $${100 * v} (referral commission + rank rewards).\nNow: ${s.multiplier}X → New: ${v}X\nThe limit is ${s.enabled ? 'ON — this works immediately.' : 'OFF — this is used when you turn it ON.'}\n\nNothing already paid or lapsed changes. Continue?`;
+    if (!confirm(msg)) return;
+    limitTool.saving = true; limitRerender();
+    try {
+        const data = { enabled: s.enabled, multiplier: v, updatedAt: Date.now(), updatedBy: auth.currentUser?.email || 'admin' };
+        await set(ref(db, 'settings/earningLimit'), data);
+        allSettings = { ...(allSettings || {}), earningLimit: data };
+        writeAuditLog({ type: 'earning_limit_multiplier', old: s.multiplier, ...data, timestamp: Date.now() });
+        limitTool.report = null;   // limits changed — reload the report
+        showToast(`✅ Earning limit is now ${v}X.`, 'success');
+    } catch (e) {
+        showToast('❌ Could not save: ' + (e.message || e), 'error');
+    }
+    limitTool.saving = false; limitRerender();
+};
 function limitRerender() {
     if (currentTab !== 'limit') return;
     const st = captureUiState();
@@ -2586,7 +2687,7 @@ async function loadLimitReport() {
         limitTool.report = res.data || null;
     } catch (e) {
         const code = String(e.code || '');
-        limitTool.error = code.includes('permission') ? 'Admin only.' : `Could not load the report. Check that Functions v3.0 is deployed. (${e.message || code})`;
+        limitTool.error = code.includes('permission') ? 'Admin only.' : `Could not load the report. Check that Functions v3.1 is deployed. (${e.message || code})`;
     }
     limitTool.loading = false;
     limitRerender();
@@ -2597,16 +2698,16 @@ window.saveEarningLimit = async function (on) {
     if (limitTool.saving) return;
     const r = limitTool.report;
     const msg = on
-        ? `🎯 TURN THE 2X EARNING LIMIT ON?\n\nFrom now on:\n• Referral commission above 2× a member's packages is NOT paid (lapsed).\n• Team business from purchases after a member reached the limit is not added to his team business.\n• Rank rewards above the limit are HELD until he buys a new package.\n${r ? `\nMembers already at/over the limit right now: ${r.reachedCount}\n` : '\n(Tip: load the report first to see who is affected.)\n'}\nNothing already paid is taken back. Continue?`
-        : '🎯 Turn the 2X Earning Limit OFF?\n\nCommission and rank rewards will be paid in full again (as before). Lapsed amounts are NOT paid back. Continue?';
+        ? `🎯 TURN THE ${limX()} EARNING LIMIT ON?\n\nFrom now on:\n• Referral commission above ${limX()} a member's packages is NOT paid (lapsed).\n• Team business from purchases after a member reached the limit is not added to his team business.\n• Rank rewards above the limit are HELD until he buys a new package.\n${r ? `\nMembers already at/over the limit right now: ${r.reachedCount}\n` : '\n(Tip: load the report first to see who is affected.)\n'}\nNothing already paid is taken back. Continue?`
+        : `🎯 Turn the ${limX()} Earning Limit OFF?\n\nCommission and rank rewards will be paid in full again (as before). Lapsed amounts are NOT paid back. Continue?`;
     if (!confirm(msg)) return;
     limitTool.saving = true; limitRerender();
     try {
-        const data = { enabled: !!on, multiplier: 2, updatedAt: Date.now(), updatedBy: auth.currentUser?.email || 'admin' };
+        const data = { enabled: !!on, multiplier: limitSettings().multiplier, updatedAt: Date.now(), updatedBy: auth.currentUser?.email || 'admin' };
         await set(ref(db, 'settings/earningLimit'), data);
         allSettings = { ...(allSettings || {}), earningLimit: data };
         writeAuditLog({ type: 'earning_limit', ...data, timestamp: Date.now() });
-        showToast(`✅ 2X Earning Limit is ${on ? 'ON' : 'OFF'}.`, 'success');
+        showToast(`✅ ${limX()} Earning Limit is ${on ? 'ON' : 'OFF'}.`, 'success');
     } catch (e) {
         showToast('❌ Could not save: ' + (e.message || e), 'error');
     }
@@ -2620,7 +2721,7 @@ window.limitDownloadCsv = function () {
     const csv = [head.join(',')].concat(rows.map((r) => [r.uid, r.name, r.email, r.invested, r.limit, r.referral, r.rank, r.earned, r.remaining, r.over, r.lapsedIncome, r.lapsedBV].map(esc).join(','))).join('\n');
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
-    a.download = `2x-limit-report-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `${limX().toLowerCase()}-limit-report-${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
 };
 
@@ -2638,11 +2739,11 @@ function renderLimitTab() {
         <div class="row g-3">
             <div class="col-lg-4">
                 <div class="card-glass h-100">
-                    <div class="card-title"><i class="bi bi-bullseye text-warning me-2"></i>2X Earning Limit
+                    <div class="card-title"><i class="bi bi-bullseye text-warning me-2"></i>${s.multiplier}X Earning Limit
                         <span class="${s.enabled ? 'badge-approved' : 'badge-rejected'}" style="margin-left:8px;font-size:0.72rem;">${s.enabled ? 'ON' : 'OFF'}</span></div>
                     <div style="font-size:0.82rem;color:#aab8d4;line-height:1.55;">
-                        Limit = <b>2 × all packages</b> the member bought (refunded not counted).<br>
-                        Counted: <b>5-level referral commission + rank rewards</b>.<br>
+                        Limit = <b>${s.multiplier} × all packages</b> the member bought (refunded not counted).<br>
+                        Counted: <b>referral commission (all levels) + rank rewards</b>.<br>
                         Not counted: Daily Release, Diamond Royalty, Direct Offer.<br><br>
                         When the limit is reached:<br>
                         • commission is <b>lapsed</b> (part that fits is paid)<br>
@@ -2652,6 +2753,16 @@ function renderLimitTab() {
                     <div class="d-flex gap-2 mt-3">
                         <button type="button" class="btn btn-success btn-sm flex-fill" onclick="saveEarningLimit(true)" ${s.enabled || limitTool.saving ? 'disabled' : ''}><i class="bi bi-toggle-on me-1"></i>Turn ON</button>
                         <button type="button" class="btn btn-outline-danger btn-sm flex-fill" onclick="saveEarningLimit(false)" ${!s.enabled || limitTool.saving ? 'disabled' : ''}><i class="bi bi-toggle-off me-1"></i>Turn OFF</button>
+                    </div>
+                    <div class="mt-3" style="padding:10px;border-radius:10px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.06);">
+                        <label for="limitMult" style="font-size:0.78rem;color:#aab8d4;font-weight:700;">Limit multiplier</label>
+                        <div class="d-flex gap-2 mt-1">
+                            <select id="limitMult" class="form-control form-control-custom form-control-sm" style="max-width:130px" onchange="document.getElementById('limitMultEx').textContent='$100 package → up to $'+(100*this.value)+' income'">
+                                ${[1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6].map((v) => `<option value="${v}" ${v === s.multiplier ? 'selected' : ''}>${v}X</option>`).join('')}
+                            </select>
+                            <button type="button" class="btn btn-outline-warning btn-sm" onclick="saveLimitMultiplier()" ${limitTool.saving ? 'disabled' : ''}><i class="bi bi-save me-1"></i>Save</button>
+                        </div>
+                        <div id="limitMultEx" class="text-muted mt-1" style="font-size:0.74rem;">$100 package → up to $${100 * s.multiplier} income</div>
                     </div>
                     ${s.updatedAt ? `<div class="text-muted mt-2" style="font-size:0.72rem;">Last change ${escapeHtml(new Date(s.updatedAt).toLocaleString('en-IN'))} by ${escapeHtml(s.updatedBy)}</div>` : ''}
                 </div>
@@ -2678,7 +2789,7 @@ function renderLimitTab() {
                         <input type="search" id="limitSearch" class="form-control form-control-custom form-control-sm" style="max-width:240px" placeholder="Search name / email / ID" value="${escapeAttr(limitTool.search)}" oninput="limitTool.search=this.value;limitRerender()">
                     </div>
                     <div class="table-responsive" style="max-height:520px;overflow:auto;"><table class="table table-custom" style="font-size:0.78rem;">
-                        <thead><tr><th>Member</th><th>Packages</th><th>Limit (2X)</th><th>Referral</th><th>Rank</th><th>Earned</th><th>Left / Over</th><th>Lapsed</th></tr></thead>
+                        <thead><tr><th>Member</th><th>Packages</th><th>Limit (${s.multiplier}X)</th><th>Referral</th><th>Rank</th><th>Earned</th><th>Left / Over</th><th>Lapsed</th></tr></thead>
                         <tbody>${rows.length ? rows.map((x) => `<tr>
                             <td><strong>${escapeHtml(x.name || '—')}</strong><br><small style="color:#556688;">${escapeHtml(x.email || x.uid)}</small></td>
                             <td>${m(x.invested)}</td><td>${m(x.limit)}</td><td>${m(x.referral)}</td><td>${m(x.rank)}</td>
@@ -2690,6 +2801,44 @@ function renderLimitTab() {
                     <div class="text-muted mt-1" style="font-size:0.72rem;">Income before the limit started is taken from each member's commission records and rank rewards. Members "over" the limit simply get no more commission until they buy a new package — nothing is taken back.</div>` : ''}
                 </div>
             </div>
+            <div class="col-12">${renderCommissionCard()}</div>
+        </div>`;
+}
+function renderCommissionCard() {
+    const sv = commSaved();
+    const d = commDraft();
+    const arr = d.map((v) => v === '' ? NaN : Number(v));
+    const total = arr.reduce((a, v) => a + (Number.isFinite(v) ? v : 0), 0);
+    const err = commCheck(arr);
+    const changed = commEdit !== null && JSON.stringify(arr) !== JSON.stringify(sv.levels);
+    return `
+        <div class="card-glass">
+            <div class="card-title d-flex justify-content-between align-items-center flex-wrap gap-2">
+                <span><i class="bi bi-diagram-3 text-info me-2"></i>Referral Commission Levels
+                    <span class="badge-approved" style="margin-left:8px;font-size:0.72rem;">${sv.levels.length} levels · ${+sv.levels.reduce((a, v) => a + v, 0).toFixed(4)}%</span></span>
+                <span style="font-size:0.74rem;color:#8899bb;">Now: ${sv.levels.map((v, i) => `L${i + 1} ${v}%`).join(' · ')}${sv.custom ? '' : ' (default)'}</span>
+            </div>
+            <div style="font-size:0.8rem;color:#aab8d4;line-height:1.5;" class="mb-2">
+                Set 1 to ${COMM_MAX_LEVELS} levels and the % for each (max ${COMM_MAX_EACH}% per level, total max ${COMM_MAX_TOTAL}%).
+                New % applies to packages bought after saving; old packages keep their %. A 0% level gets no commission but still counts the team business.
+            </div>
+            <div class="row g-2">
+                ${d.map((v, i) => `<div class="col-6 col-md-4 col-lg-2">
+                    <label for="commLv${i}" style="font-size:0.72rem;color:#8899bb;font-weight:700;">LEVEL ${i + 1} %</label>
+                    <input id="commLv${i}" type="number" min="0" max="${COMM_MAX_EACH}" step="0.01" inputmode="decimal" class="form-control form-control-custom form-control-sm" value="${escapeAttr(v)}" oninput="commInput()">
+                </div>`).join('')}
+            </div>
+            <div class="d-flex flex-wrap gap-2 align-items-center mt-3">
+                <button type="button" class="btn btn-outline-secondary btn-sm" onclick="commAddLevel()" ${d.length >= COMM_MAX_LEVELS ? 'disabled' : ''}><i class="bi bi-plus-lg"></i> Add level</button>
+                <button type="button" class="btn btn-outline-secondary btn-sm" onclick="commRemoveLevel()" ${d.length <= 1 ? 'disabled' : ''}><i class="bi bi-dash-lg"></i> Remove last</button>
+                <button type="button" class="btn btn-outline-secondary btn-sm" onclick="commUseDefault()">Default 8/4/2/1/1</button>
+                ${commEdit !== null ? '<button type="button" class="btn btn-outline-secondary btn-sm" onclick="commReset()">Cancel changes</button>' : ''}
+                <span style="font-size:0.85rem;margin-left:auto;">Total: <b id="commTotal" style="color:${err ? '#f87171' : '#34d399'}">${+total.toFixed(4)}%</b></span>
+                <button type="button" class="btn btn-success btn-sm" onclick="saveCommission()" ${limitTool.saving ? 'disabled' : ''}><i class="bi bi-save me-1"></i>Save levels</button>
+            </div>
+            <div id="commErr" style="color:#f87171;font-size:0.78rem;min-height:1em;" class="mt-1">${escapeHtml(err)}</div>
+            <div style="font-size:0.74rem;color:#8899bb;">Example, $100 package: <span id="commEx">${commExample(arr)}</span>${changed ? ' <b style="color:#fbbf24;">(not saved yet)</b>' : ''}</div>
+            ${sv.updatedAt ? `<div class="text-muted mt-1" style="font-size:0.72rem;">Last change ${escapeHtml(new Date(sv.updatedAt).toLocaleString('en-IN'))} by ${escapeHtml(sv.updatedBy)}</div>` : ''}
         </div>`;
 }
 window.limitRerender = limitRerender;
