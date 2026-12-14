@@ -1,6 +1,13 @@
 // ============================================================
 // ADMIN PANEL - RND STAKING (v16 — v15 design + fixes, 4 Dec 2026)
 // ============================================================
+// v24 (14 Dec 2026) — FAST LOADING:
+//   The panel no longer downloads the whole "users" node in the browser
+//   (it had grown → data took 10–15 minutes). The user list now comes from
+//   the server function adminUsersLite (compressed, without old daily-release
+//   lines). New / changed withdrawals still arrive live (last 25 only), and
+//   every admin action reloads just that one user. "Refresh" button reloads all.
+//   + New dashboard card: total Fixed Wallet RND.
 // SAME design, same tabs, same buttons as v15. Fixes:
 //   [COST]  v15 kept 6 live downloads open. v16 keeps only what the
 //           screens use: users (1 live listener) + settings.
@@ -521,6 +528,7 @@ async function updateWithdrawalStatusAtomic(uid, withdrawalId, newStatus, remark
         finalResult = { success: false, error: err.message || 'Transaction failed' };
     }
 
+    if (finalResult && finalResult.success) refreshUser(uid);
     return finalResult;
 }
 
@@ -631,6 +639,7 @@ async function processAdminAdjustment(uid, walletType, amount, type, description
         }
 
         writeAuditLog({ ...auditRecord, uid });
+        refreshUser(uid);
         return { success: true, txId: txId, newBalance: auditRecord?.newBalance };
     } catch (error) {
         console.error('Admin adjustment error:', error);
@@ -683,19 +692,115 @@ onAuthStateChanged(auth, (user) => {
 });
 
 // ============================================================
+// v24: FAST USER LOADING (server function adminUsersLite)
+// ============================================================
+const usersLiteFn = httpsCallable(functions, 'adminUsersLite', { timeout: 300000 });
+let liteState = { loading: false, at: 0, info: null, error: '' };
+async function gunzipB64(b64) {
+    const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    const stream = new Blob([bin]).stream().pipeThrough(new DecompressionStream('gzip'));
+    return await new Response(stream).text();
+}
+// Same trimming as the server (keeps the list light when one user is reloaded)
+function trimUserLite(u) {
+    if (!u || typeof u !== 'object') return u;
+    const out = { ...u };
+    if (u.transactions && typeof u.transactions === 'object') {
+        const keep = {}, rel = [];
+        for (const [id, tx] of Object.entries(u.transactions)) {
+            if (tx && (tx.type === 'daily_release' || tx.type === 'pending_release')) rel.push([id, tx]); else keep[id] = tx;
+        }
+        rel.sort((a, b) => (Number(b[1].timestamp) || 0) - (Number(a[1].timestamp) || 0));
+        rel.slice(0, 20).forEach(([id, tx]) => { keep[id] = tx; });
+        out.transactions = keep;
+    }
+    if (u.withdrawalSettings && typeof u.withdrawalSettings === 'object') {
+        const ws = {};
+        for (const [k, v] of Object.entries(u.withdrawalSettings)) if (!/hash|salt|password|pin|secret/i.test(k)) ws[k] = v;
+        out.withdrawalSettings = ws;
+    }
+    return out;
+}
+function liteStatusHtml() {
+    if (liteState.loading) return '<span class="text-warning"><span class="spinner-border spinner-border-sm"></span> Loading users…</span>';
+    if (liteState.error) return `<span class="text-danger">⚠️ ${escapeHtml(liteState.error)}</span>`;
+    if (!liteState.at) return '';
+    const t = new Date(liteState.at).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+    return `<span class="text-muted">Users updated ${t}</span>`;
+}
+function paintLiteStatus() {
+    const el = document.getElementById('liteStatus');
+    if (el) el.innerHTML = liteStatusHtml();
+}
+async function loadUsersLite(force) {
+    if (liteState.loading) return;
+    liteState.loading = true; liteState.error = ''; paintLiteStatus();
+    try {
+        const res = await usersLiteFn({ force: !!force });
+        const d = res && res.data;
+        if (!d || !d.ok || !d.gz) throw new Error('Server sent no data');
+        const newUsers = JSON.parse(await gunzipB64(d.gz)) || {};
+        detectActivityFromUsers(newUsers, allUsers);
+        allUsers = newUsers;
+        liteState.at = d.at || Date.now(); liteState.info = d.info || null;
+        extractTransactionsFromUsers();
+        if (d.info) console.log('[admin] users loaded', d.count, 'users, sent', d.info.sentMB, 'MB (full', d.info.fullMB, 'MB)', d.cached ? '(cached)' : '', d.info.heaviest);
+    } catch (e) {
+        console.error('Users load error:', e);
+        const code = String((e && e.code) || '');
+        liteState.error = code.includes('not-found') || code.includes('internal')
+            ? 'Function "adminUsersLite" not reachable — please deploy rnd-functions.zip (v3.4).'
+            : 'Error loading users: ' + (e && e.message || e);
+        showToast('⚠️ ' + liteState.error, 'error');
+    } finally {
+        liteState.loading = false;
+        if (isDataLoaded) safeRender(); else paintLiteStatus();
+    }
+}
+window.refreshAllUsers = function () { loadUsersLite(true); };
+// Reload ONE user (after an admin action / live withdrawal change)
+async function refreshUser(uid) {
+    if (!uid) return;
+    try {
+        const snap = await get(ref(db, `users/${uid}`));
+        const old = allUsers[uid];
+        if (snap.exists()) {
+            const nu = trimUserLite(snap.val());
+            allUsers = { ...allUsers, [uid]: nu };
+            detectActivityFromUsers({ [uid]: nu }, old ? { [uid]: old } : {}, allUsers);
+        } else {
+            const c = { ...allUsers }; delete c[uid]; allUsers = c;
+        }
+        extractTransactionsFromUsers();
+        if (isDataLoaded) safeRender();
+    } catch (e) { console.warn('refreshUser', uid, e && e.message); }
+}
+
+// ============================================================
 // REALTIME LISTENERS
 // ============================================================
 function setupRealtimeListeners() {
     // v16: never open the same listeners twice (each re-open = full download)
     if (dataListeners.users) return;
 
-    dataListeners.users = onValue(ref(db, 'users'), (snapshot) => {
-        const newUsers = snapshot.exists() ? snapshot.val() : {};
-        detectActivityFromUsers(newUsers, allUsers);
-        allUsers = newUsers;
-        extractTransactionsFromUsers();
-        if (isDataLoaded) safeRender();
-    }, (error) => { console.error('Users listener error:', error); showToast('⚠️ Error loading users: ' + error.message, 'error'); });
+    // v24: users come from the server (adminUsersLite) — no full download here.
+    dataListeners.users = true;
+    loadUsersLite(false);
+    // Live: only the newest 25 withdrawal records (tiny). A new / changed one
+    // reloads just that user, so pending withdrawals still appear at once.
+    const seenW = {};
+    let firstW = true;
+    dataListeners.withdrawals = onValue(query(ref(db, 'withdrawals'), limitToLast(25)), (snap) => {
+        const v = snap.exists() ? snap.val() : {};
+        const changed = new Set();
+        for (const [k, w] of Object.entries(v)) {
+            const sig = (w && w.status) + '|' + (w && (w.updatedAt || w.processedAt || ''));
+            if (!firstW && seenW[k] !== sig && w && w.uid) changed.add(w.uid);
+            seenW[k] = sig;
+        }
+        firstW = false;
+        changed.forEach((uid) => refreshUser(uid));
+    }, (error) => console.warn('Withdrawals listener:', error && error.message));
 
     // v16: withdrawals / deposits / global transactions / campaign_rewards
     // listeners removed — every screen reads from users (no extra download).
@@ -752,8 +857,8 @@ function pushActivity(activity) {
     }
 }
 
-function detectActivityFromUsers(newUsers, oldUsers) {
-    const ownerMap = newUsers;
+function detectActivityFromUsers(newUsers, oldUsers, ownerMapOpt) {
+    const ownerMap = ownerMapOpt || newUsers;
     for (const uid in newUsers) {
         const u = newUsers[uid];
         if (!u || u.role === 'admin') continue;
@@ -1017,17 +1122,14 @@ async function loadAdminPanel() {
     if (panelStarted) { renderDashboard(); return; }
     panelStarted = true;
     try {
+        const ac = document.getElementById('adminContent');
+        if (ac) ac.innerHTML = `<div class="text-center py-5"><div class="spinner-border text-success mb-3"></div>
+            <h5>Loading users…</h5><p class="text-muted small mb-0">Server is preparing the list (first open can take up to a minute).</p></div>`;
         setupRealtimeListeners();
-        await new Promise((resolve) => {
-            let attempts = 0;
-            const checkData = () => {
-                attempts++;
-                const hasData = Object.keys(allUsers).length > 0 || attempts > 15;
-                if (hasData) { isDataLoaded = true; previousSnapshot.initialized = true; resolve(); }
-                else setTimeout(checkData, 500);
-            };
-            checkData();
-        });
+        // wait for the server list (max 5 minutes)
+        const t0 = Date.now();
+        while (liteState.loading && Date.now() - t0 < 300000) await new Promise((r) => setTimeout(r, 300));
+        isDataLoaded = true; previousSnapshot.initialized = true;
         renderDashboard();
     } catch (error) {
         console.error('Error loading admin:', error);
@@ -1047,19 +1149,20 @@ async function loadAdminPanel() {
 // ============================================================
 function computeStats() {
     let totalUsers = 0, totalDepositWallet = 0, totalRNDWallet = 0,
-        totalLockedRND = 0, totalReferrals = 0, totalReferralWallet = 0, totalSwapWallet = 0;
+        totalLockedRND = 0, totalReferrals = 0, totalReferralWallet = 0, totalSwapWallet = 0, totalFixedWallet = 0;
     for (let key in allUsers) {
         const u = allUsers[key];
         if (u.role === 'admin') continue;
         totalUsers++;
         totalRNDWallet += (Number(u.rndWallet) || 0);
         totalLockedRND += (Number(u.lockedRND) || 0);
+        totalFixedWallet += Math.max(0, Number(u.fixedWallet) || 0);
         totalDepositWallet += (Number(u.depositWallet) || 0);
         totalReferralWallet += (Number(u.referralWallet) || 0);
         totalSwapWallet += (Number(u.swapWallet) || 0);
         totalReferrals += (Number(u.totalReferrals) || 0);
     }
-    return { totalUsers, totalDepositWallet, totalRNDWallet, totalLockedRND, totalReferrals, totalReferralWallet, totalSwapWallet };
+    return { totalUsers, totalDepositWallet, totalRNDWallet, totalLockedRND, totalFixedWallet, totalReferrals, totalReferralWallet, totalSwapWallet };
 }
 
 function countPendingItems() {
@@ -1103,7 +1206,8 @@ function renderDashboard() {
             <div class="col-12">
                 <div class="d-flex flex-wrap justify-content-between align-items-center">
                     <h4 class="fw-bold"><i class="bi bi-shield-lock text-success me-2"></i>Admin Dashboard</h4>
-                    <span class="text-muted small">${escapeHtml(new Date().toLocaleString('en-IN'))}</span>
+                    <span class="small d-flex align-items-center gap-2 flex-wrap"><span id="liteStatus">${liteStatusHtml()}</span>
+                        <button class="btn btn-sm btn-outline-success" onclick="refreshAllUsers()" ${liteState.loading ? 'disabled' : ''}><i class="bi bi-arrow-clockwise"></i> Refresh</button></span>
                 </div>
                 <hr class="border-secondary">
             </div>
@@ -1165,28 +1269,35 @@ function renderDashboard() {
             <!-- STATS ROW 2 -->
             <div class="col-12">
                 <div class="row g-3">
-                    <div class="col-md-3 col-6">
+                    <div class="col-lg col-md-4 col-6">
                         <div class="stat-card">
                             <div class="stat-icon" style="background:rgba(46,204,113,0.12);color:#2ecc71;"><i class="bi bi-wallet2"></i></div>
                             <div class="stat-number" style="color:#2ecc71;">$${stats.totalDepositWallet.toFixed(2)}</div>
                             <div class="stat-label">Deposit Wallet</div>
                         </div>
                     </div>
-                    <div class="col-md-3 col-6">
+                    <div class="col-lg col-md-4 col-6">
                         <div class="stat-card">
                             <div class="stat-icon" style="background:rgba(96,165,250,0.12);color:#60a5fa;"><i class="bi bi-coin"></i></div>
                             <div class="stat-number" style="color:#60a5fa;">${stats.totalRNDWallet.toFixed(2)}</div>
                             <div class="stat-label">RND Wallet</div>
                         </div>
                     </div>
-                    <div class="col-md-3 col-6">
+                    <div class="col-lg col-md-4 col-6">
                         <div class="stat-card">
                             <div class="stat-icon" style="background:rgba(167,139,250,0.12);color:#a78bfa;"><i class="bi bi-lock"></i></div>
                             <div class="stat-number" style="color:#a78bfa;">${stats.totalLockedRND.toFixed(2)}</div>
                             <div class="stat-label">Locked RND</div>
                         </div>
                     </div>
-                    <div class="col-md-3 col-6">
+                    <div class="col-lg col-md-4 col-6">
+                        <div class="stat-card">
+                            <div class="stat-icon" style="background:rgba(244,114,182,0.12);color:#f472b6;"><i class="bi bi-safe"></i></div>
+                            <div class="stat-number" style="color:#f472b6;">${stats.totalFixedWallet.toFixed(2)}</div>
+                            <div class="stat-label">Fixed Wallet RND</div>
+                        </div>
+                    </div>
+                    <div class="col-lg col-md-4 col-6">
                         <div class="stat-card">
                             <div class="stat-icon" style="background:rgba(251,191,36,0.12);color:#fbbf24;"><i class="bi bi-people"></i></div>
                             <div class="stat-number" style="color:#fbbf24;">${stats.totalReferrals}</div>
@@ -2061,7 +2172,8 @@ window.handleAdminAdjustment = async function(e) {
 // ============================================================
 // USER DETAILS ALERT
 // ============================================================
-window.viewUserDetails = function(userId) {
+window.viewUserDetails = async function(userId) {
+    await refreshUser(userId);
     const user = allUsers[userId];
     if (!user) { showToast('❌ User not found!', 'error'); return; }
     const userTxs = allTransactions.filter(t => t.uid === userId);
@@ -2083,6 +2195,7 @@ ${(user.banned === true || user.banned === 'true') ? '⛔ BANNED\n' : ''}━━�
 🔄 Swap Wallet: $${(Number(user.swapWallet) || 0).toFixed(2)}
 📊 RND Wallet: ${(Number(user.rndWallet) || 0).toFixed(4)} RND
 🔒 Locked RND: ${(Number(user.lockedRND) || 0).toFixed(2)}
+🏦 Fixed Wallet: ${(Number(user.fixedWallet) || 0).toFixed(2)} RND
 💵 Total Stake: $${(Number(user.totalStake) || 0).toFixed(2)}
 🏢 Team Business: $${(Number(user.teamBusiness) || 0).toFixed(2)}
 ━━━━━━━━━━━━━━━━━━━━━━
@@ -2173,6 +2286,7 @@ function renderSettingsTab() {
                     <div class="info-row"><span class="label">Total Swap Wallet</span><span class="value" style="color:#22d3ee;">$${stats.totalSwapWallet.toFixed(2)}</span></div>
                     <div class="info-row"><span class="label">Total RND Wallet</span><span class="value" style="color:#60a5fa;">${stats.totalRNDWallet.toFixed(2)}</span></div>
                     <div class="info-row"><span class="label">Total Locked RND</span><span class="value" style="color:#a78bfa;">${stats.totalLockedRND.toFixed(2)}</span></div>
+                    <div class="info-row"><span class="label">Total Fixed Wallet RND</span><span class="value" style="color:#f472b6;">${stats.totalFixedWallet.toFixed(2)}</span></div>
                 </div>
                 <div class="col-md-6">
                     <h6 class="text-muted">🔗 Quick Links</h6>
@@ -2258,6 +2372,7 @@ window.emailToolSubmit = async function () {
         const r = res.data || {};
         if (r.ok) {
             emailTool.result = r;
+            refreshUser(emailTool.uid);
             showToast(`✅ Email changed: ${r.oldEmail || '—'} → ${r.newEmail}`, 'success');
             ['etNew', 'etConfirm', 'etReason'].forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
             writeAuditLog({ type: 'email_change', uid: emailTool.uid, oldEmail: r.oldEmail, newEmail: r.newEmail, timestamp: Date.now() });
@@ -2939,6 +3054,7 @@ window.fixedRelease = async function () {
     }
     fixedTool.busy = false;
     await loadFixed();
+    loadUsersLite(true);
 };
 window.fixedFindOld = async function () {
     if (fixedTool.oldLoading) return;
@@ -2971,6 +3087,7 @@ window.fixedMoveOld = async function () {
     fixedTool.oldBusy = false;
     fixedTool.old = null; fixedTool.oldSel = new Set();
     await loadFixed();
+    loadUsersLite(true);
     await window.fixedFindOld();
 };
 function renderFixedOld() {
