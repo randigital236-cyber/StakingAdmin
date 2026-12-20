@@ -108,7 +108,7 @@ const STATE_LABELS = {
     both_pending: 'Business & Package Pending'
 };
 
-const ADMIN_EMAILS = ['admin@rndstaking.com', 'randigital236@gmail.com'];
+const ADMIN_EMAILS = ['randigital236@gmail.com'];  // v25: one admin only
 const MAIN_ADMIN_PAGE = encodeURI('index admin.html');
 const PAGE_SIZE = 25;
 const TIMEZONE = 'Asia/Kolkata';
@@ -355,9 +355,6 @@ onAuthStateChanged(auth, async (user) => {
         return;
     }
     let isAdmin = ADMIN_EMAILS.includes(String(user.email || '').trim().toLowerCase());
-    if (!isAdmin) {
-        try { isAdmin = (await readSmall(`users/${user.uid}/role`)) === 'admin'; } catch (_) { isAdmin = false; }
-    }
     if (!isAdmin) {
         showToast('Access denied — admin only', 'error');
         setTimeout(async () => { try { await signOut(auth); } catch (_) { /* ignore */ } window.location.href = MAIN_ADMIN_PAGE; }, 2000);
