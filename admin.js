@@ -1,6 +1,15 @@
 // ============================================================
 // ADMIN PANEL - RND STAKING (v16 — v15 design + fixes, 4 Dec 2026)
 // ============================================================
+// v25 (20 Dec 2026) — SECURITY:
+//   • Admin CREDIT / DEBIT removed completely (no form, no code).
+//   • Withdrawal approve / reject (+ refund) now done by the server function
+//     adminWithdrawalAction — this browser can no longer change any balance
+//     (the new Rules block it even for the admin login).
+//   • Only ONE admin account: randigital236@gmail.com (admin@rndstaking.com and
+//     "role: admin" removed). Users that still carry role "admin" are shown as a
+//     warning on the dashboard.
+//   • Auto logout after 20 minutes without activity.
 // v24 (14 Dec 2026) — FAST LOADING:
 //   The panel no longer downloads the whole "users" node in the browser
 //   (it had grown → data took 10–15 minutes). The user list now comes from
@@ -101,11 +110,8 @@ const auth = getAuth(app);
 const db = getDatabase(app);
 const functions = getFunctions(app, 'asia-southeast1');
 
-// 🔥 DONO ADMIN EMAILS (Rules me jo 2 admin hain wahi yahan)
-const ADMIN_EMAILS = [
-  'admin@rndstaking.com',
-  'randigital236@gmail.com'
-];
+// v25: only ONE admin account (same as Rules + Functions)
+const ADMIN_EMAILS = ['randigital236@gmail.com'];
 function isAdminEmail(email) {
   return ADMIN_EMAILS.includes(String(email || '').trim().toLowerCase());
 }
@@ -413,123 +419,26 @@ async function writeAuditLog(record) {
 //  - Agar tx me deducted === false likha ho to refund nahi hota
 //  - Dobara refund kabhi nahi hota (refunded flag + pending-only check)
 // ============================================================
+const withdrawalActionFn = httpsCallable(functions, 'adminWithdrawalAction', { timeout: 60000 });
+// v25: approve / reject (+ refund) is done by the SERVER. This browser never
+// changes a balance.
 async function updateWithdrawalStatusAtomic(uid, withdrawalId, newStatus, remark = '', extra = null) {
-    if (!uid || !withdrawalId) {
-        return { success: false, error: 'Missing uid or withdrawalId' };
-    }
-    if (!['approved', 'rejected'].includes(newStatus)) {
-        return { success: false, error: 'Invalid target status' };
-    }
-
-    const userRef = ref(db, 'users/' + uid);
-    const now = Date.now();
-    let refundInfo = null;
-    let finalResult = { success: false, error: 'Unknown error' };
-
+    if (!['approved', 'rejected'].includes(newStatus)) return { success: false, error: 'Invalid target status' };
+    const pay = extra && extra.payTxHash ? {
+        payTxHash: extra.payTxHash, paidFrom: extra.paidFrom, paidTo: extra.paidTo, paidToken: extra.paidToken,
+        paidAmount: extra.paidAmount, paidBlock: extra.paidBlock || undefined
+    } : null;
     try {
-        const result = await runTransaction(userRef, (currentData) => {
-            refundInfo = null; // retry par reset
-            if (!currentData) return currentData;
-
-            const transactions = currentData.transactions || {};
-            let targetTxKey = null;
-            let targetTx = null;
-
-            for (let key in transactions) {
-                const tx = transactions[key];
-                if (tx && tx.type === 'withdrawal' && tx.withdrawalId === withdrawalId) {
-                    targetTxKey = key;
-                    targetTx = { ...tx };
-                    break;
-                }
-            }
-
-            if (!targetTxKey || !targetTx) return; // abort
-
-            const currentStatus = String(targetTx.status || 'pending').toLowerCase();
-            if (currentStatus !== 'pending') return; // abort (already processed)
-
-            targetTx.status = newStatus;
-            targetTx.updatedAt = now;
-            if (remark) targetTx.remark = remark;
-
-            if (newStatus === 'rejected') {
-                const alreadyRefunded = targetTx.refunded === true;
-                const notDeducted = targetTx.deducted === false;
-
-                if (!alreadyRefunded && !notDeducted) {
-                    const deductedAmt = Number(targetTx.deductedAmount);
-                    const refundAmount = (isFinite(deductedAmt) && deductedAmt > 0)
-                        ? deductedAmt
-                        : (Number(targetTx.amount) || 0);
-
-                    const walletCandidates = [
-                        targetTx.deductedFromWallet, targetTx.walletType,
-                        targetTx.sourceWallet, targetTx.fromWallet
-                    ];
-                    const fallbackWallet = String(targetTx.currency || '').toUpperCase() === 'RND' ? 'rndWallet' : 'referralWallet';
-                    const refundWallet = walletCandidates.find(w => VALID_WALLETS.includes(w)) || fallbackWallet;
-
-                    if (refundAmount > 0 && isFinite(refundAmount)) {
-                        const currentBal = Number(currentData[refundWallet] || 0);
-                        const safeBal = isFinite(currentBal) ? currentBal : 0;
-                        const newBal = Math.round((safeBal + refundAmount) * 1e8) / 1e8;
-
-                        currentData[refundWallet] = newBal;
-                        targetTx.refunded = true;
-                        targetTx.refundedAt = now;
-                        targetTx.refundedAmount = refundAmount;
-                        targetTx.refundedToWallet = refundWallet;
-
-                        refundInfo = { amount: refundAmount, wallet: refundWallet, newBalance: newBal };
-                    }
-                }
-            }
-
-            if (newStatus === 'approved' && extra && typeof extra === 'object') Object.assign(targetTx, extra);
-            targetTx.processedAt = now;
-            targetTx.processedBy = 'admin';
-            targetTx.isFinalized = true;
-
-            transactions[targetTxKey] = targetTx;
-
-            return { ...currentData, transactions };
-        });
-
-        if (result.committed) {
-            finalResult = { success: true, refund: refundInfo };
-            writeAuditLog({ type: 'withdrawal_' + newStatus, uid, withdrawalId, status: newStatus, remark: remark || '', refund: refundInfo || null, timestamp: now });
-            await syncWithdrawalAcrossLocations(withdrawalId, newStatus, remark, newStatus === 'approved' ? extra : null);
-        } else {
-            const snap = await get(userRef);
-            if (snap.exists()) {
-                const txs = snap.val().transactions || {};
-                let found = null;
-                for (let k in txs) {
-                    if (txs[k] && txs[k].type === 'withdrawal' && txs[k].withdrawalId === withdrawalId) {
-                        found = txs[k];
-                        break;
-                    }
-                }
-                if (!found) {
-                    finalResult = { success: false, error: 'Withdrawal not found' };
-                } else {
-                    finalResult = {
-                        success: false,
-                        error: `Already processed (current status: ${found.status})`
-                    };
-                }
-            } else {
-                finalResult = { success: false, error: 'User data not found' };
-            }
-        }
+        const res = await withdrawalActionFn({ uid, withdrawalId, action: newStatus === 'approved' ? 'approve' : 'reject', remark: remark || '', pay });
+        const d = (res && res.data) || {};
+        if (d.success) refreshUser(uid);
+        return d.success ? { success: true, refund: d.refund || null } : { success: false, error: d.error || 'Failed' };
     } catch (err) {
-        console.error('Withdrawal status update error:', err);
-        finalResult = { success: false, error: err.message || 'Transaction failed' };
+        console.error('adminWithdrawalAction error:', err);
+        const code = String((err && err.code) || '');
+        if (code.includes('not-found') || code.includes('internal')) return { success: false, error: 'Function "adminWithdrawalAction" not reachable — please deploy rnd-functions (v3.5).' };
+        return { success: false, error: (err && err.message) || 'Failed' };
     }
-
-    if (finalResult && finalResult.success) refreshUser(uid);
-    return finalResult;
 }
 
 // Status ko baaki locations me sync (sirf jo Rules me allowed hain: withdrawals, transactions)
@@ -564,87 +473,9 @@ async function syncWithdrawalAcrossLocations(withdrawalId, newStatus, remark, ex
 // ============================================================
 // 🔥 ADMIN ADJUSTMENT — SAFE WITH AUDIT (audit user ke transactions me save hota hai)
 // ============================================================
-async function processAdminAdjustment(uid, walletType, amount, type, description, remark = '') {
-    if (!uid) return { success: false, error: 'Missing user' };
-    if (!VALID_WALLETS.includes(walletType)) {
-        return { success: false, error: 'Invalid wallet type' };
-    }
-    if (!['credit', 'debit'].includes(type)) {
-        return { success: false, error: 'Invalid type' };
-    }
-
-    const numAmount = Number(amount);
-    if (!isFinite(numAmount) || isNaN(numAmount) || numAmount <= 0) {
-        return { success: false, error: 'Amount must be a positive finite number' };
-    }
-
-    const cleanAmount = Math.round(numAmount * 1e8) / 1e8;
-
-    const userRef = ref(db, 'users/' + uid);
-    const now = Date.now();
-    const txId = 'tx_adj_' + now + '_' + Math.random().toString(36).substr(2, 8);
-
-    try {
-        let auditRecord = null;
-
-        const result = await runTransaction(userRef, (currentData) => {
-            if (!currentData) return currentData;
-
-            const currentBalance = Number(currentData[walletType] || 0);
-            const cleanCurrent = isFinite(currentBalance) ? currentBalance : 0;
-
-            const newBalanceRaw = type === 'credit'
-                ? cleanCurrent + cleanAmount
-                : cleanCurrent - cleanAmount;
-
-            const newBalance = Math.round(newBalanceRaw * 1e8) / 1e8;
-
-            if (newBalance < 0) return;
-
-            auditRecord = {
-                txId: txId,
-                type: type === 'credit' ? 'admin_credit' : 'admin_debit',
-                walletType: walletType,
-                amount: cleanAmount,
-                oldBalance: cleanCurrent,
-                newBalance: newBalance,
-                currency: walletType === 'rndWallet' ? 'RND' : 'USDT',
-                timestamp: now,
-                date: new Date().toDateString(),
-                status: 'completed',
-                description: description || `${type === 'credit' ? 'Admin Credit' : 'Admin Debit'}`,
-                remark: remark,
-                performedBy: 'admin',
-                source: 'admin_panel'
-            };
-
-            const transactions = currentData.transactions || {};
-            transactions[txId] = auditRecord;
-
-            return {
-                ...currentData,
-                [walletType]: newBalance,
-                transactions: transactions
-            };
-        });
-
-        if (!result.committed) {
-            const snap = await get(userRef);
-            if (!snap.exists()) return { success: false, error: 'User not found' };
-            const bal = Number(snap.val()[walletType] || 0);
-            if (type === 'debit' && bal < cleanAmount) {
-                return { success: false, error: `Insufficient balance. Available: ${fmtAmount(bal, walletType === 'rndWallet' ? 'RND' : 'USDT')}` };
-            }
-            return { success: false, error: 'Transaction not committed' };
-        }
-
-        writeAuditLog({ ...auditRecord, uid });
-        refreshUser(uid);
-        return { success: true, txId: txId, newBalance: auditRecord?.newBalance };
-    } catch (error) {
-        console.error('Admin adjustment error:', error);
-        return { success: false, error: error.message };
-    }
+// v25: admin credit / debit REMOVED (security). Kept only as a stub.
+async function processAdminAdjustment() {
+    return { success: false, error: 'Credit / Debit is disabled for security.' };
 }
 
 // ============================================================
@@ -690,6 +521,43 @@ onAuthStateChanged(auth, (user) => {
         mobileAdjustUser = null;
     }
 });
+
+
+// v25: accounts that still carry role "admin" (no longer gives any power,
+// but a hacker may have set it — check who they are)
+function suspiciousRoleHtml() {
+    const list = Object.entries(allUsers || {}).filter(([, u]) => u && u.role === 'admin' && !isAdminEmail(u.email));
+    if (!list.length) return '';
+    return `<div class="alert mb-3" style="background:rgba(239,68,68,.1);border:1px solid rgba(239,68,68,.45);color:#fca5a5;">
+        <b><i class="bi bi-exclamation-octagon"></i> ${list.length} account(s) have role "admin"</b> — this no longer gives admin power, but please check them:
+        <div class="small mt-1">${list.slice(0, 20).map(([k, u]) => `${escapeHtml(u.name || '')} · ${escapeHtml(u.email || '')} · <span class="font-monospace">${escapeHtml(k)}</span>`).join('<br>')}</div></div>`;
+}
+
+// v25: every past admin credit / debit (to check what a hacker may have done)
+function adjustHistoryHtml() {
+    const list = (allTransactions || []).filter((t) => t && (t.type === 'admin_credit' || t.type === 'admin_debit'))
+        .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+    if (!list.length) return '';
+    const rows = list.slice(0, 200).map((t) => {
+        const u = t.user || allUsers[t.uid] || {};
+        const cur = t.walletType === 'rndWallet' || String(t.currency || '').toUpperCase() === 'RND' ? 'RND' : 'USDT';
+        return `<tr><td>${escapeHtml(new Date(t.timestamp || 0).toLocaleString('en-IN'))}</td><td>${t.type === 'admin_credit' ? '<span class="text-success">CREDIT</span>' : '<span class="text-danger">DEBIT</span>'}</td>
+            <td>${escapeHtml(fmtAmount(t.amount || 0, cur))}</td><td>${escapeHtml(WALLET_LABELS[t.walletType] || t.walletType || '')}</td>
+            <td>${escapeHtml(u.name || '')}<br><small class="text-muted">${escapeHtml(u.email || '')} · ${escapeHtml(t.uid || '')}</small></td><td><small>${escapeHtml(t.description || '')}</small></td></tr>`;
+    }).join('');
+    return `<details class="card-glass mb-3" style="border-color:rgba(251,191,36,.4);"><summary style="cursor:pointer;color:#fbbf24;font-weight:700;">
+        <i class="bi bi-clipboard-data"></i> Old admin Credit / Debit history (${list.length}) — check for anything you did not do</summary>
+        <div class="table-responsive mt-2"><table class="table table-custom"><thead><tr><th>Date</th><th>Type</th><th>Amount</th><th>Wallet</th><th>User</th><th>Note</th></tr></thead><tbody>${rows}</tbody></table></div></details>`;
+}
+
+// v25: auto logout after 20 minutes without activity
+let __lastAct = Date.now();
+['click', 'keydown', 'mousemove', 'touchstart', 'scroll'].forEach((ev) => document.addEventListener(ev, () => { __lastAct = Date.now(); }, { passive: true }));
+setInterval(() => {
+    if (auth.currentUser && Date.now() - __lastAct > 20 * 60 * 1000) {
+        signOut(auth).finally(() => location.reload());
+    }
+}, 60000);
 
 // ============================================================
 // v24: FAST USER LOADING (server function adminUsersLite)
@@ -830,7 +698,7 @@ function extractTransactionsFromUsers() {
     allPackages = [];
     for (let uid in allUsers) {
         const user = allUsers[uid];
-        if (user.role === 'admin') continue;
+        if (isAdminEmail(user.email)) continue;
         const transactions = user.transactions || {};
         for (let txId in transactions) {
             allTransactions.push({ id: txId, uid, user, source: 'user_transactions', ...transactions[txId] });
@@ -861,7 +729,7 @@ function detectActivityFromUsers(newUsers, oldUsers, ownerMapOpt) {
     const ownerMap = ownerMapOpt || newUsers;
     for (const uid in newUsers) {
         const u = newUsers[uid];
-        if (!u || u.role === 'admin') continue;
+        if (!u || isAdminEmail(u.email)) continue;
 
         const userKey = `user_${uid}`;
         if (!previousSnapshot.users.has(userKey)) {
@@ -1152,7 +1020,7 @@ function computeStats() {
         totalLockedRND = 0, totalReferrals = 0, totalReferralWallet = 0, totalSwapWallet = 0, totalFixedWallet = 0;
     for (let key in allUsers) {
         const u = allUsers[key];
-        if (u.role === 'admin') continue;
+        if (isAdminEmail(u.email)) continue;
         totalUsers++;
         totalRNDWallet += (Number(u.rndWallet) || 0);
         totalLockedRND += (Number(u.lockedRND) || 0);
@@ -1211,6 +1079,8 @@ function renderDashboard() {
                 </div>
                 <hr class="border-secondary">
             </div>
+            ${suspiciousRoleHtml()}
+            ${adjustHistoryHtml()}
 
             <!-- QUICK NAV SECTION -->
             <div class="col-12">
@@ -1416,7 +1286,7 @@ window.handleTopSearch = function(query) {
         const matched = [];
         for (const uid in allUsers) {
             const u = allUsers[uid];
-            if (!u || u.role === 'admin') continue;
+            if (!u || isAdminEmail(u.email)) continue;
             const name = String(u.name || '').toLowerCase();
             const username = String(u.username || '').toLowerCase();
             const email = String(u.email || '').toLowerCase();
@@ -1943,79 +1813,13 @@ window.filterDeposits = function(value) {
 // USERS TAB (Inline Adjustments)
 // ============================================================
 function renderUsersTab() {
-    const filteredUsers = Object.keys(allUsers).filter(k => allUsers[k].role !== 'admin');
+    const filteredUsers = Object.keys(allUsers).filter(k => !isAdminEmail(allUsers[k].email));
     const selectedUser = mobileAdjustUser ? allUsers[mobileAdjustUser] : null;
 
     return `
-        <div class="card-glass mb-4" style="background:rgba(96,165,250,0.05);border-color:rgba(96,165,250,0.2);">
-            <div class="card-title" style="color:#60a5fa;border-bottom-color:rgba(96,165,250,0.2);">
-                <i class="bi bi-wallet2"></i> Quick Wallet Adjustment (Credit / Debit)
-            </div>
-
-            <div class="mb-3 position-relative">
-                <label class="form-label text-muted small">Search User (Name, Username, Email or UID)</label>
-                <div class="position-relative">
-                    <i class="bi bi-search position-absolute" style="left:15px;top:12px;color:#556688;"></i>
-                    <input type="text" id="adjustSearchInput" class="form-control form-control-custom" style="padding-left:40px;"
-                           placeholder="Type to search..." oninput="handleAdjustSearch(this.value)" autocomplete="off">
-                </div>
-                <div id="adjustSearchResults" class="position-absolute w-100 mt-1 shadow-lg"
-                     style="z-index:9999; max-height:250px; overflow-y:auto; background:#0f172a; border:1px solid rgba(96,165,250,0.5); border-radius:8px; display:none;">
-                </div>
-            </div>
-
-            ${selectedUser ? `
-                <div class="mb-3 p-3 rounded" style="background:rgba(96,165,250,0.1); border:1px solid rgba(96,165,250,0.3);">
-                    <div class="d-flex align-items-center justify-content-between">
-                        <div>
-                            <div class="fw-bold" style="color:#fff;font-size:1.1rem;">${escapeHtml(selectedUser.name || 'Unknown')} <span class="text-muted">@${escapeHtml(selectedUser.username || 'N/A')}</span></div>
-                            <div class="small" style="color:#60a5fa;">UID: ${escapeHtml(mobileAdjustUser)}</div>
-                        </div>
-                        <div class="text-end small">
-                            <div><span class="text-muted">Deposit</span> <strong style="color:#2ecc71;">$${(Number(selectedUser.depositWallet) || 0).toFixed(2)}</strong></div>
-                            <div><span class="text-muted">Referral</span> <strong style="color:#fbbf24;">$${(Number(selectedUser.referralWallet) || 0).toFixed(2)}</strong></div>
-                            <div><span class="text-muted">Swap</span> <strong style="color:#22d3ee;">$${(Number(selectedUser.swapWallet) || 0).toFixed(2)}</strong></div>
-                            <div><span class="text-muted">RND</span> <strong style="color:#60a5fa;">${(Number(selectedUser.rndWallet) || 0).toFixed(4)}</strong></div>
-                        </div>
-                    </div>
-                </div>
-            ` : ''}
-
-            <form id="adminAdjustForm" class="row g-2 align-items-end">
-                <input type="hidden" id="adminUserSelect" value="${selectedUser ? escapeAttr(mobileAdjustUser) : ''}">
-
-                <div class="col-md-3">
-                    <label class="form-label">Select Wallet</label>
-                    <select id="adminWalletSelect" class="form-control form-control-custom">
-                        <option value="depositWallet">Deposit Wallet (USDT)</option>
-                        <option value="referralWallet">Referral Wallet (USDT)</option>
-                        <option value="swapWallet">Swap Wallet (USDT)</option>
-                        <option value="rndWallet">RND Wallet (Tokens)</option>
-                    </select>
-                </div>
-                <div class="col-md-2">
-                    <label class="form-label">Action</label>
-                    <select id="adminAdjustType" class="form-control form-control-custom">
-                        <option value="credit">➕ Credit (Add)</option>
-                        <option value="debit">➖ Debit (Remove)</option>
-                    </select>
-                </div>
-                <div class="col-md-2">
-                    <label class="form-label">Amount</label>
-                    <input type="number" id="adminAdjustAmount" class="form-control form-control-custom" placeholder="0.00" step="any" min="0" required>
-                </div>
-                <div class="col-md-3">
-                    <label class="form-label">Remark / Reason</label>
-                    <input type="text" id="adminAdjustDesc" class="form-control form-control-custom" placeholder="e.g. Bonus, Correction">
-                </div>
-                <div class="col-md-2">
-                    <button type="submit" class="btn btn-warning-custom w-100" ${!selectedUser ? 'disabled' : ''} id="adjustSubmitBtn">
-                        <i class="bi bi-shield-check"></i> Apply
-                    </button>
-                </div>
-            </form>
+        <div class="alert py-2 small mb-3" style="background:rgba(46,204,113,.08);border:1px solid rgba(46,204,113,.3);color:#9fd8b4;">
+            <i class="bi bi-shield-lock"></i> Wallet Credit / Debit is switched off for security. Balances change only through deposits, packages, rewards and withdrawals.
         </div>
-
         <div class="card-glass">
             <div class="d-flex flex-wrap justify-content-between align-items-center mb-3">
                 <div class="card-title" style="margin-bottom:0;"><i class="bi bi-people text-success me-2"></i>All Users (${filteredUsers.length})</div>
@@ -2082,7 +1886,7 @@ window.handleAdjustSearch = function(query) {
         const matched = [];
         for (const uid in allUsers) {
             const u = allUsers[uid];
-            if (!u || u.role === 'admin') continue;
+            if (!u || isAdminEmail(u.email)) continue;
             const name = String(u.name || '').toLowerCase();
             const username = String(u.username || '').toLowerCase();
             const email = String(u.email || '').toLowerCase();
@@ -2128,46 +1932,7 @@ window.selectUserForAdjustment = function(uid) {
     showToast('✅ User selected for adjustment', 'success');
 };
 
-window.handleAdminAdjustment = async function(e) {
-    if (e) e.preventDefault();
-
-    const uid = document.getElementById('adminUserSelect').value;
-    const walletType = document.getElementById('adminWalletSelect').value;
-    const type = document.getElementById('adminAdjustType').value;
-    const amount = parseFloat(document.getElementById('adminAdjustAmount').value);
-    const description = document.getElementById('adminAdjustDesc').value || `${type === 'credit' ? 'Admin Credit' : 'Admin Debit'}`;
-
-    if (!uid) { showToast('❌ Please select a user first!', 'error'); return; }
-    if (!amount || amount <= 0) { showToast('❌ Enter a valid amount!', 'error'); return; }
-
-    const unit = walletType === 'rndWallet' ? 'RND' : 'USDT';
-    if (!confirm(`⚠️ Are you sure you want to ${type.toUpperCase()} ${fmtAmount(amount, unit)} ${type === 'credit' ? 'to' : 'from'} ${WALLET_LABELS[walletType] || walletType}?`)) return;
-
-    const btn = document.getElementById('adjustSubmitBtn');
-    const orig = btn.innerHTML;
-    btn.disabled = true;
-    btn.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>Processing...';
-
-    try {
-        const result = await processAdminAdjustment(uid, walletType, amount, type, description);
-        if (result.success) {
-            showToast(`✅ Successfully ${type === 'credit' ? 'Credited' : 'Debited'} ${fmtAmount(amount, unit)} (${WALLET_LABELS[walletType]})`, 'success');
-            document.getElementById('adminAdjustAmount').value = '';
-            document.getElementById('adminAdjustDesc').value = '';
-
-            mobileAdjustUser = null;
-            setTimeout(renderDashboard, 500);
-        } else {
-            showToast('❌ Failed: ' + (result.error || 'Error'), 'error');
-            btn.disabled = false;
-            btn.innerHTML = orig;
-        }
-    } catch (error) {
-        showToast('❌ Error: ' + error.message, 'error');
-        btn.disabled = false;
-        btn.innerHTML = orig;
-    }
-};
+window.handleAdminAdjustment = function (e) { if (e) e.preventDefault(); showToast('Credit / Debit is disabled for security.', 'error'); };
 
 // ============================================================
 // USER DETAILS ALERT
