@@ -1,6 +1,15 @@
 // ============================================================
 // ADMIN PANEL - RND STAKING (v16 — v15 design + fixes, 4 Dec 2026)
 // ============================================================
+// v26 (20 Dec 2026) — ADMIN PIN + LOCKED SETTINGS:
+//   • After e-mail + password the panel asks for the ADMIN PIN. The PIN is a
+//     server secret (never in the database). Without it every admin function
+//     refuses — no user list, no approve/reject, no settings, no Fixed release,
+//     no e-mail change. 5 wrong PINs → admin locked 30 minutes.
+//   • Settings (rate, commission, earning limit, withdrawal / Auto Pay) are
+//     saved only through the server (adminSaveSettings) — the Rules block
+//     direct writes.
+//   • Auto Pay limit per account is max 50 USDT / 50 RND (fixed on the server).
 // v25 (20 Dec 2026) — SECURITY:
 //   • Admin CREDIT / DEBIT removed completely (no form, no code).
 //   • Withdrawal approve / reject (+ refund) now done by the server function
@@ -109,6 +118,26 @@ const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getDatabase(app);
 const functions = getFunctions(app, 'asia-southeast1');
+
+// v26: Admin PIN (kept only in this tab's memory) + wrapper for admin functions
+let ADMIN_PIN = '';
+function adminCall(name, opts) {
+    const fn = httpsCallable(functions, name, opts);
+    return async (data) => {
+        try { return await fn({ ...(data || {}), pin: ADMIN_PIN }); }
+        catch (e) {
+            const c = String((e && e.code) || '');
+            if (c.includes('permission-denied') && /PIN/i.test(String(e.message))) { ADMIN_PIN = ''; setTimeout(() => location.reload(), 2500); }
+            throw e;
+        }
+    };
+}
+async function saveSettingServer(key, value) {
+    const r = await adminCall('adminSaveSettings')({ key, value });
+    const d = (r && r.data) || {};
+    if (!d.ok) throw new Error(d.error || 'Not saved');
+    return d.value;
+}
 
 // v25: only ONE admin account (same as Rules + Functions)
 const ADMIN_EMAILS = ['randigital236@gmail.com'];
@@ -394,9 +423,11 @@ document.getElementById('loginForm').addEventListener('submit', async function(e
     }
 });
 
-document.getElementById('logoutBtn').addEventListener('click', async function() {
+window.logoutAdmin = async function () {
+    ADMIN_PIN = '';
     try { await signOut(auth); } catch (error) { showToast('❌ Logout error: ' + error.message, 'error'); }
-});
+};
+document.getElementById('logoutBtn').addEventListener('click', window.logoutAdmin);
 
 
 // Audit log (naye Rules ke "admin" node me) — fail ho to main kaam par asar nahi
@@ -419,7 +450,7 @@ async function writeAuditLog(record) {
 //  - Agar tx me deducted === false likha ho to refund nahi hota
 //  - Dobara refund kabhi nahi hota (refunded flag + pending-only check)
 // ============================================================
-const withdrawalActionFn = httpsCallable(functions, 'adminWithdrawalAction', { timeout: 60000 });
+const withdrawalActionFn = adminCall('adminWithdrawalAction', { timeout: 60000 });
 // v25: approve / reject (+ refund) is done by the SERVER. This browser never
 // changes a balance.
 async function updateWithdrawalStatusAtomic(uid, withdrawalId, newStatus, remark = '', extra = null) {
@@ -495,8 +526,7 @@ onAuthStateChanged(auth, (user) => {
         document.getElementById('userEmail').textContent = user.email;
         document.getElementById('dbStatus').className = 'db-status loading';
         document.getElementById('dbStatus').innerHTML = '<i class="bi bi-database"></i> Authenticated';
-        showToast('✅ Welcome Admin!', 'success');
-        loadAdminPanel();
+        askAdminPin();
     } else {
         document.getElementById('passwordScreen').style.display = 'flex';
         document.getElementById('mainNav').style.display = 'none';
@@ -505,7 +535,7 @@ onAuthStateChanged(auth, (user) => {
         document.getElementById('adminPasswordInput').focus();
         document.getElementById('loginBtn').disabled = false;
         document.getElementById('loginBtn').innerHTML = '<i class="bi bi-shield-lock me-2"></i>Login';
-        for (let key in dataListeners) if (dataListeners[key]) dataListeners[key]();
+        for (let key in dataListeners) if (typeof dataListeners[key] === 'function') dataListeners[key]();
         dataListeners = {};
         allUsers = {}; allTransactions = []; allPackages = [];
         allWithdrawals = {}; allDeposits = {};
@@ -550,6 +580,47 @@ function adjustHistoryHtml() {
         <div class="table-responsive mt-2"><table class="table table-custom"><thead><tr><th>Date</th><th>Type</th><th>Amount</th><th>Wallet</th><th>User</th><th>Note</th></tr></thead><tbody>${rows}</tbody></table></div></details>`;
 }
 
+// ============================================================
+// v26: ADMIN PIN SCREEN (after e-mail + password)
+// ============================================================
+const adminUnlockFn = httpsCallable(functions, 'adminUnlock', { timeout: 30000 });
+function askAdminPin(msg) {
+    const ac = document.getElementById('adminContent');
+    if (!ac) return;
+    ac.innerHTML = `<div class="d-flex justify-content-center py-5"><form id="pinForm" class="card-glass" style="max-width:380px;width:100%;text-align:center;">
+        <div style="font-size:2.4rem;color:#2ecc71;"><i class="bi bi-shield-lock-fill"></i></div>
+        <h5 class="fw-bold mt-2">Admin PIN</h5>
+        <p class="text-muted small">Second lock for the admin panel. Without the PIN nothing can be seen or changed.</p>
+        <input id="pinInput" type="password" class="form-control form-control-custom text-center mb-3" autocomplete="off" placeholder="Enter Admin PIN" style="font-size:1.2rem;letter-spacing:4px;">
+        <div id="pinMsg" class="small mb-2" style="color:#f87171;min-height:1.2em;">${msg ? escapeHtml(msg) : ''}</div>
+        <button id="pinBtn" class="btn btn-success w-100" type="submit"><i class="bi bi-unlock"></i> Unlock</button>
+        <button class="btn btn-link btn-sm text-muted mt-2" type="button" onclick="logoutAdmin()">Logout</button></form></div>`;
+    const f = document.getElementById('pinForm');
+    const inp = document.getElementById('pinInput');
+    setTimeout(() => inp && inp.focus(), 50);
+    f.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const pin = String(inp.value || '');
+        if (!pin) return;
+        const btn = document.getElementById('pinBtn');
+        btn.disabled = true; btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Checking…';
+        try {
+            await adminUnlockFn({ pin });
+            ADMIN_PIN = pin; inp.value = '';
+            showToast('✅ Welcome Admin!', 'success');
+            loadAdminPanel();
+        } catch (err) {
+            const code = String((err && err.code) || '');
+            const m = code.includes('not-found') || (code.includes('internal') && !err.message)
+                ? 'Function "adminUnlock" not reachable — please deploy rnd-functions (v3.6).'
+                : (err && err.message) || 'Wrong PIN';
+            document.getElementById('pinMsg').textContent = m;
+            btn.disabled = false; btn.innerHTML = '<i class="bi bi-unlock"></i> Unlock';
+            inp.value = ''; inp.focus();
+        }
+    });
+}
+
 // v25: auto logout after 20 minutes without activity
 let __lastAct = Date.now();
 ['click', 'keydown', 'mousemove', 'touchstart', 'scroll'].forEach((ev) => document.addEventListener(ev, () => { __lastAct = Date.now(); }, { passive: true }));
@@ -562,7 +633,7 @@ setInterval(() => {
 // ============================================================
 // v24: FAST USER LOADING (server function adminUsersLite)
 // ============================================================
-const usersLiteFn = httpsCallable(functions, 'adminUsersLite', { timeout: 300000 });
+const usersLiteFn = adminCall('adminUsersLite', { timeout: 300000 });
 let liteState = { loading: false, at: 0, info: null, error: '' };
 async function gunzipB64(b64) {
     const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
@@ -2133,7 +2204,7 @@ window.emailToolSubmit = async function () {
     emailTool.busy = true; emailTool.error = ''; emailTool.result = null;
     renderDashboard();
     try {
-        const res = await httpsCallable(functions, 'adminChangeEmail')({ uid: emailTool.uid, newEmail, reason, logoutAll, resetLink });
+        const res = await adminCall('adminChangeEmail')({ uid: emailTool.uid, newEmail, reason, logoutAll, resetLink });
         const r = res.data || {};
         if (r.ok) {
             emailTool.result = r;
@@ -2293,7 +2364,7 @@ async function loadAutoPay() {
     autoPay.loading = true; autoPay.error = '';
     apRerender();
     try {
-        const res = await httpsCallable(functions, 'adminHotWallet', { timeout: 120000 })({});
+        const res = await adminCall('adminHotWallet', { timeout: 120000 })({});
         autoPay.status = res.data || null;
     } catch (e) {
         const code = String(e.code || '');
@@ -2323,7 +2394,7 @@ window.saveAutoPaySettings = async function () {
         closedMessage: String(val('wdClosedMsg')?.value || '').trim().slice(0, 200),
         updatedAt: Date.now(), updatedBy: auth.currentUser?.email || 'admin'
     };
-    for (const [k, max] of [['autoLimitUSDT', 100000], ['autoLimitRND', 100000000], ['dailyTotalUSDT', 10000000], ['dailyTotalRND', 1000000000]]) {
+    for (const [k, max] of [['autoLimitUSDT', 50], ['autoLimitRND', 50], ['dailyTotalUSDT', 5000], ['dailyTotalRND', 20000]]) {
         if (!Number.isFinite(data[k]) || data[k] < 0 || data[k] > max) { showToast(`❌ Please enter a valid number (0 – ${max}).`, 'error'); return; }
     }
     const st = autoPay.status;
@@ -2339,8 +2410,8 @@ window.saveAutoPaySettings = async function () {
     }
     autoPay.saving = true; apRerender();
     try {
-        await set(ref(db, 'settings/withdrawal'), data);
-        allSettings = { ...(allSettings || {}), withdrawal: data };
+        const savedW = await saveSettingServer('withdrawal', data);
+        allSettings = { ...(allSettings || {}), withdrawal: savedW };
         writeAuditLog({ type: 'autopay_settings', ...data, timestamp: Date.now() });
         showToast(`✅ Saved. Auto Pay is ${on ? 'ON' : 'OFF'}.`, 'success');
     } catch (e) {
@@ -2536,8 +2607,8 @@ window.saveCommission = async function () {
     limitTool.saving = true; limitRerender();
     try {
         const data = { levels: arr, updatedAt: Date.now(), updatedBy: auth.currentUser?.email || 'admin' };
-        await set(ref(db, 'settings/commission'), data);
-        allSettings = { ...(allSettings || {}), commission: data };
+        const savedC = await saveSettingServer('commission', data);
+        allSettings = { ...(allSettings || {}), commission: savedC };
         writeAuditLog({ type: 'commission_levels', old, levels: arr, total: t, updatedBy: data.updatedBy, timestamp: Date.now() });
         commEdit = null;
         showToast(`✅ Commission saved: ${arr.length} levels, total ${t}%.`, 'success');
@@ -2558,8 +2629,8 @@ window.saveLimitMultiplier = async function () {
     limitTool.saving = true; limitRerender();
     try {
         const data = { enabled: s.enabled, multiplier: v, updatedAt: Date.now(), updatedBy: auth.currentUser?.email || 'admin' };
-        await set(ref(db, 'settings/earningLimit'), data);
-        allSettings = { ...(allSettings || {}), earningLimit: data };
+        const savedL = await saveSettingServer('earningLimit', data);
+        allSettings = { ...(allSettings || {}), earningLimit: savedL };
         writeAuditLog({ type: 'earning_limit_multiplier', old: s.multiplier, ...data, timestamp: Date.now() });
         limitTool.report = null;   // limits changed — reload the report
         showToast(`✅ Earning limit is now ${v}X.`, 'success');
@@ -2579,7 +2650,7 @@ async function loadLimitReport() {
     limitTool.loading = true; limitTool.error = '';
     limitRerender();
     try {
-        const res = await httpsCallable(functions, 'adminEarningsReport', { timeout: 300000 })({});
+        const res = await adminCall('adminEarningsReport', { timeout: 300000 })({});
         limitTool.report = res.data || null;
     } catch (e) {
         const code = String(e.code || '');
@@ -2600,8 +2671,8 @@ window.saveEarningLimit = async function (on) {
     limitTool.saving = true; limitRerender();
     try {
         const data = { enabled: !!on, multiplier: limitSettings().multiplier, updatedAt: Date.now(), updatedBy: auth.currentUser?.email || 'admin' };
-        await set(ref(db, 'settings/earningLimit'), data);
-        allSettings = { ...(allSettings || {}), earningLimit: data };
+        const savedL = await saveSettingServer('earningLimit', data);
+        allSettings = { ...(allSettings || {}), earningLimit: savedL };
         writeAuditLog({ type: 'earning_limit', ...data, timestamp: Date.now() });
         showToast(`✅ ${limX()} Earning Limit is ${on ? 'ON' : 'OFF'}.`, 'success');
     } catch (e) {
@@ -2756,7 +2827,7 @@ async function loadFixed() {
     if (fixedTool.loading) return;
     fixedTool.loading = true; fixedTool.error = ''; fixedRerender();
     try {
-        const res = await httpsCallable(functions, 'adminFixedRelease', { timeout: 120000 })({ action: 'list' });
+        const res = await adminCall('adminFixedRelease', { timeout: 120000 })({ action: 'list' });
         fixedTool.data = res.data || null;
         const ok = new Set((fixedTool.data?.rows || []).filter(fxReady).map((r) => r.key));
         fixedTool.selected = new Set([...fixedTool.selected].filter((k) => ok.has(k)));
@@ -2808,7 +2879,7 @@ window.fixedRelease = async function () {
     fixedTool.busy = true; fixedRerender();
     const requestId = 'fx' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
     try {
-        const res = await httpsCallable(functions, 'adminFixedRelease', { timeout: 300000 })({ action: 'release', percent: pv.p, keys: [...fixedTool.selected], requestId });
+        const res = await adminCall('adminFixedRelease', { timeout: 300000 })({ action: 'release', percent: pv.p, keys: [...fixedTool.selected], requestId });
         const d = res.data || {};
         fixedTool.last = d;
         writeAuditLog({ type: 'fixed_release', requestId, percent: pv.p, released: d.released || 0, totalRND: d.totalRND || 0, failed: d.failed || 0, timestamp: Date.now() });
@@ -2825,7 +2896,7 @@ window.fixedFindOld = async function () {
     if (fixedTool.oldLoading) return;
     fixedTool.oldLoading = true; fixedTool.oldErr = ''; fixedRerender();
     try {
-        const r = await httpsCallable(functions, 'adminFixedRelease', { timeout: 300000 })({ action: 'listOld' });
+        const r = await adminCall('adminFixedRelease', { timeout: 300000 })({ action: 'listOld' });
         fixedTool.old = r.data || { rows: [], totalRND: 0 };
         fixedTool.oldSel = new Set();
     } catch (e) {
@@ -2842,7 +2913,7 @@ window.fixedMoveOld = async function () {
     if (!confirm(`🔒 MOVE ${rows.length} OLD 6 MONTHS FIXED PACKAGE(S) TO THE FIXED WALLET?\n\nTotal ${tot.toLocaleString('en-US', { maximumFractionDigits: 4 })} RND: Locked RND → Fixed Wallet (same RND, nothing added or removed).\n\nAfter this they are NOT released automatically on the maturity day any more — you release them from this tab (any %), like new Fixed packages.\n\nThis cannot be undone. Continue?`)) return;
     fixedTool.oldBusy = true; fixedRerender();
     try {
-        const r = await httpsCallable(functions, 'adminFixedRelease', { timeout: 300000 })({ action: 'moveOld', keys: [...fixedTool.oldSel] });
+        const r = await adminCall('adminFixedRelease', { timeout: 300000 })({ action: 'moveOld', keys: [...fixedTool.oldSel] });
         const d = r.data || {};
         writeAuditLog({ type: 'fixed_move_old', moved: d.moved || 0, totalRND: d.totalRND || 0, failed: d.failed || 0, timestamp: Date.now() });
         showToast(`✅ Moved ${d.moved || 0} package(s), ${Number(d.totalRND || 0).toLocaleString('en-US', { maximumFractionDigits: 4 })} RND to Fixed Wallets${d.failed ? ` — ${d.failed} skipped` : ''}.`, d.failed ? 'warning' : 'success');
@@ -2993,7 +3064,7 @@ async function saveSettings() {
     const btn = document.getElementById('saveSettingsBtn');
     if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>Saving...'; }
     try {
-        await set(ref(db, 'settings/rate'), rate);
+        await saveSettingServer('rate', rate);
         const display = document.getElementById('currentRateDisplay');
         if (display) display.textContent = rate;
         showToast('✅ Rate updated to $' + rate, 'success');
