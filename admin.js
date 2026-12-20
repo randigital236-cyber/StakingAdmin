@@ -1,6 +1,13 @@
 // ============================================================
 // ADMIN PANEL - RND STAKING (v16 — v15 design + fixes, 4 Dec 2026)
 // ============================================================
+// v29 (20 Dec 2026):
+//   • Opening / reloading the panel always gets FRESH users from the
+//     server (no 3-minute old copy), so a new member or package shows
+//     at once after a page reload.
+//   • Header shows the live status: "🟢 Live" or "🔴 Live OFF" (with the
+//     reason, e.g. Rules v37 not published).
+//
 // v28 (20 Dec 2026):
 //   • Your own member account (same e-mail as admin) is shown again in all
 //     lists / transactions (v25 hid it by mistake).
@@ -807,7 +814,7 @@ function setupRealtimeListeners() {
 
     // v24: users come from the server (adminUsersLite) — no full download here.
     dataListeners.users = true;
-    loadUsersLite(false);
+    loadUsersLite(true);   // v29: always fresh on open / reload
     // Live: only the newest 25 withdrawal records (tiny). A new / changed one
     // reloads just that user, so pending withdrawals still appear at once.
     const seenW = {};
@@ -835,7 +842,12 @@ function setupRealtimeListeners() {
             if (!feedFirst && f && f.uid) queueFeed(f);
         }
         feedFirst = false;
-    }, (error) => console.warn('Feed listener:', error && error.message));
+        setFeedState('on');
+    }, (error) => {
+        console.warn('Feed listener:', error && error.message);
+        const denied = /permission|denied/i.test(String((error && (error.code || error.message)) || ''));
+        setFeedState('off', denied ? 'Firebase Rules v37 not published (adminFeed read denied)' : String((error && error.message) || 'error'));
+    });
 
     // v16: withdrawals / deposits / global transactions / campaign_rewards
     // listeners removed — every screen reads from users (no extra download).
@@ -853,8 +865,31 @@ function setupRealtimeListeners() {
         }
     });
 
-    document.getElementById('dbStatus').className = 'db-status connected';
-    document.getElementById('dbStatus').innerHTML = '<i class="bi bi-database"></i> Connected';
+    paintDbStatus();
+}
+
+// v29: live status in the header
+let feedState = { s: 'wait', why: '' };
+function paintDbStatus() {
+    const el = document.getElementById('dbStatus');
+    if (!el) return;
+    if (feedState.s === 'off') {
+        el.className = 'db-status loading';
+        el.style.color = '#f87171';
+        el.title = feedState.why;
+        el.innerHTML = '<i class="bi bi-broadcast"></i> 🔴 Live OFF';
+    } else {
+        el.className = 'db-status connected';
+        el.style.color = '';
+        el.title = feedState.s === 'on' ? 'New transactions appear without refresh' : '';
+        el.innerHTML = '<i class="bi bi-database"></i> Connected' + (feedState.s === 'on' ? ' · 🟢 Live' : '');
+    }
+}
+function setFeedState(st, why) {
+    const was = feedState.s;
+    feedState = { s: st, why: why || '' };
+    paintDbStatus();
+    if (st === 'off' && was !== 'off') showToast('🔴 Live updates OFF: ' + (why || '') + '. Use Refresh meanwhile.', 'error');
 }
 
 // ============================================================
