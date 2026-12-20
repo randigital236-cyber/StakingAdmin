@@ -1,6 +1,18 @@
 // ============================================================
 // ADMIN PANEL - RND STAKING (v16 — v15 design + fixes, 4 Dec 2026)
 // ============================================================
+// v28 (20 Dec 2026):
+//   • Your own member account (same e-mail as admin) is shown again in all
+//     lists / transactions (v25 hid it by mistake).
+//   • Recent Transactions: 50 rows + a detail line (transfer from → to,
+//     referral level + from whom, swap RND in, withdrawal address).
+//   • Daily releases also arrive live (server v3.7.1).
+// v27 (20 Dec 2026) — LIVE UPDATES:
+//   • Listens to adminFeed (newest 40 lines, tiny). Every new deposit,
+//     withdrawal, transfer, swap, package, referral commission, rank reward,
+//     royalty, fixed release and new registration appears at once in Recent
+//     Transactions / Withdrawals / Live Activity — no refresh needed.
+//   • Only that user's new transaction + balances are read (very light).
 // v26 (20 Dec 2026) — ADMIN PIN + LOCKED SETTINGS:
 //   • After e-mail + password the panel asks for the ADMIN PIN. The PIN is a
 //     server secret (never in the database). Without it every admin function
@@ -621,6 +633,77 @@ function askAdminPin(msg) {
     });
 }
 
+// ============================================================
+// v27: LIVE FEED → update only the users that changed
+// ============================================================
+const feedQueue = new Map();   // uid -> { txIds:Set, register:bool }
+let feedTimer = null;
+function queueFeed(f) {
+    const add = (uid, txId, reg) => {
+        if (!uid || typeof uid !== 'string') return;
+        const q = feedQueue.get(uid) || { txIds: new Set(), register: false };
+        if (txId) q.txIds.add(String(txId));
+        if (reg) q.register = true;
+        feedQueue.set(uid, q);
+    };
+    add(f.uid, f.txId, f.type === 'register');
+    clearTimeout(feedTimer);
+    feedTimer = setTimeout(flushFeed, 700);
+}
+const FEED_FIELDS = ['depositWallet', 'referralWallet', 'rndWallet', 'swapWallet', 'lockedRND', 'fixedWallet',
+    'totalReferrals', 'referralEarnings', 'teamBusiness', 'totalStake', 'totalReleased'];
+async function applyFeedUser(uid, q) {
+    const old = allUsers[uid];
+    if (q.register || !old) { await refreshUser(uid); return; }
+    const base = `users/${uid}`;
+    const ids = [...q.txIds];
+    const [txSnaps, valSnaps] = await Promise.all([
+        Promise.all(ids.map((id) => get(ref(db, `${base}/transactions/${id}`)))),
+        Promise.all(FEED_FIELDS.map((f) => get(ref(db, `${base}/${f}`))))
+    ]);
+    const nu = { ...old, transactions: { ...(old.transactions || {}) } };
+    const pkgIds = [];
+    ids.forEach((id, i) => {
+        if (!txSnaps[i].exists()) return;
+        const tx = txSnaps[i].val();
+        nu.transactions[id] = tx;
+        if (tx && tx.type === 'package' && tx.packageId) pkgIds.push(String(tx.packageId));
+    });
+    FEED_FIELDS.forEach((f, i) => { if (valSnaps[i].exists()) nu[f] = valSnaps[i].val(); });
+    if (pkgIds.length) {
+        const ps = await Promise.all(pkgIds.map((p) => get(ref(db, `${base}/packages/${p}`))));
+        nu.packages = { ...(old.packages || {}) };
+        pkgIds.forEach((p, i) => { if (ps[i].exists()) nu.packages[p] = ps[i].val(); });
+    }
+    allUsers = { ...allUsers, [uid]: nu };
+    detectActivityFromUsers({ [uid]: nu }, { [uid]: old }, allUsers);
+}
+async function flushFeed() {
+    const jobs = [...feedQueue.entries()];
+    feedQueue.clear();
+    for (const [uid, q] of jobs) {
+        try { await applyFeedUser(uid, q); } catch (e) { console.warn('feed user', uid, e && e.message); }
+    }
+    extractTransactionsFromUsers();
+    if (isDataLoaded) safeRender();
+}
+
+// v28: one short detail line for Recent Transactions
+function txDetail(t) {
+    if (!t) return '';
+    const nm = (x) => String(x || '').slice(0, 40);
+    if (t.type === 'transfer_sent') return `→ to ${nm(t.to || t.toUsername || t.toUid)}`;
+    if (t.type === 'transfer_received') return `← from ${nm(t.from || t.fromUsername || t.fromUid)}`;
+    if (t.type === 'referral_commission' || t.type === 'level_commission' || t.type === 'direct_commission' || t.type === 'team_commission')
+        return `Level ${t.level || t.referralLevel || '?'}${t.percent ? ' (' + t.percent + '%)' : ''} from ${nm(t.fromName || t.fromUser || t.fromUsername || t.fromUid)}${t.packageAmount ? ' · $' + t.packageAmount + ' package' : ''}`;
+    if (t.type === 'swap') return `${(Number(t.amountIn) || 0).toFixed(4)} RND → USDT`;
+    if (t.type === 'withdrawal') return `${t.walletAddress ? String(t.walletAddress).slice(0, 8) + '…' + String(t.walletAddress).slice(-6) : ''}${t.autoPayStatus === 'paid' || t.paidVia === 'auto_pay' ? ' · Auto Pay' : ''}`;
+    if (t.type === 'package') return `${nm(t.planName)}${t.rndReceived ? ' · ' + (Number(t.rndReceived) || 0).toFixed(2) + ' RND' : ''}`;
+    if (t.type === 'rank_reward') return nm(t.rank);
+    if (t.type === 'fixed_release') return nm(t.planName);
+    return '';
+}
+
 // v25: auto logout after 20 minutes without activity
 let __lastAct = Date.now();
 ['click', 'keydown', 'mousemove', 'touchstart', 'scroll'].forEach((ev) => document.addEventListener(ev, () => { __lastAct = Date.now(); }, { passive: true }));
@@ -741,6 +824,19 @@ function setupRealtimeListeners() {
         changed.forEach((uid) => refreshUser(uid));
     }, (error) => console.warn('Withdrawals listener:', error && error.message));
 
+    // v27: live feed of every new transaction (written by the server)
+    const feedSeen = new Set();
+    let feedFirst = true;
+    dataListeners.feed = onValue(query(ref(db, 'adminFeed'), limitToLast(40)), (snap) => {
+        const v = snap.exists() ? snap.val() : {};
+        for (const [k, f] of Object.entries(v)) {
+            if (feedSeen.has(k)) continue;
+            feedSeen.add(k);
+            if (!feedFirst && f && f.uid) queueFeed(f);
+        }
+        feedFirst = false;
+    }, (error) => console.warn('Feed listener:', error && error.message));
+
     // v16: withdrawals / deposits / global transactions / campaign_rewards
     // listeners removed — every screen reads from users (no extra download).
 
@@ -769,7 +865,6 @@ function extractTransactionsFromUsers() {
     allPackages = [];
     for (let uid in allUsers) {
         const user = allUsers[uid];
-        if (isAdminEmail(user.email)) continue;
         const transactions = user.transactions || {};
         for (let txId in transactions) {
             allTransactions.push({ id: txId, uid, user, source: 'user_transactions', ...transactions[txId] });
@@ -800,7 +895,7 @@ function detectActivityFromUsers(newUsers, oldUsers, ownerMapOpt) {
     const ownerMap = ownerMapOpt || newUsers;
     for (const uid in newUsers) {
         const u = newUsers[uid];
-        if (!u || isAdminEmail(u.email)) continue;
+        if (!u) continue;
 
         const userKey = `user_${uid}`;
         if (!previousSnapshot.users.has(userKey)) {
@@ -1091,7 +1186,7 @@ function computeStats() {
         totalLockedRND = 0, totalReferrals = 0, totalReferralWallet = 0, totalSwapWallet = 0, totalFixedWallet = 0;
     for (let key in allUsers) {
         const u = allUsers[key];
-        if (isAdminEmail(u.email)) continue;
+        if (!u) continue;
         totalUsers++;
         totalRNDWallet += (Number(u.rndWallet) || 0);
         totalLockedRND += (Number(u.lockedRND) || 0);
@@ -1357,7 +1452,7 @@ window.handleTopSearch = function(query) {
         const matched = [];
         for (const uid in allUsers) {
             const u = allUsers[uid];
-            if (!u || isAdminEmail(u.email)) continue;
+            if (!u) continue;
             const name = String(u.name || '').toLowerCase();
             const username = String(u.username || '').toLowerCase();
             const email = String(u.email || '').toLowerCase();
@@ -1399,7 +1494,7 @@ window.handleTopSearch = function(query) {
 // DASHBOARD TAB
 // ============================================================
 function renderDashboardTab() {
-    const recent = allTransactions.slice(0, 20);
+    const recent = allTransactions.slice(0, 50);
     if (recent.length === 0) {
         return `<div class="card-glass"><div class="card-title"><i class="bi bi-clock-history text-success me-2"></i>Recent Transactions</div><div class="no-data"><i class="bi bi-inbox"></i><p>No recent activity</p></div></div>`;
     }
@@ -1422,7 +1517,7 @@ function renderDashboardTab() {
                             return `
                                 <tr>
                                     <td><i class="bi ${getTypeIcon(item.type)}" style="color:${amountColor};"></i> ${escapeHtml(getTypeLabel(item.type))}</td>
-                                    <td><strong>${escapeHtml(item.user?.name || 'Unknown')}</strong></td>
+                                    <td><strong>${escapeHtml(item.user?.name || 'Unknown')}</strong>${txDetail(item) ? `<br><small style="color:#fbbf24;">${escapeHtml(txDetail(item))}</small>` : ''}</td>
                                     <td><strong style="color:${amountColor}">${sign}${escapeHtml(txDisplayAmount(item))}</strong>${txWalletName(item) ? `<br><small style="color:#60a5fa;">${escapeHtml(txWalletName(item))}</small>` : ''}${item.refunded ? `<br><small style="color:#34d399;">↩ Refunded${item.refundedToWallet ? ' to ' + escapeHtml(WALLET_LABELS[item.refundedToWallet] || item.refundedToWallet) : ''}</small>` : ''}</td>
                                     <td><span class="${statusClass}">${statusText}</span></td>
                                     <td style="font-size:0.8rem;color:#8899bb;">${escapeHtml(new Date(item.timestamp || 0).toLocaleString('en-IN'))}</td>
@@ -1884,7 +1979,7 @@ window.filterDeposits = function(value) {
 // USERS TAB (Inline Adjustments)
 // ============================================================
 function renderUsersTab() {
-    const filteredUsers = Object.keys(allUsers).filter(k => !isAdminEmail(allUsers[k].email));
+    const filteredUsers = Object.keys(allUsers);
     const selectedUser = mobileAdjustUser ? allUsers[mobileAdjustUser] : null;
 
     return `
@@ -1957,7 +2052,7 @@ window.handleAdjustSearch = function(query) {
         const matched = [];
         for (const uid in allUsers) {
             const u = allUsers[uid];
-            if (!u || isAdminEmail(u.email)) continue;
+            if (!u) continue;
             const name = String(u.name || '').toLowerCase();
             const username = String(u.username || '').toLowerCase();
             const email = String(u.email || '').toLowerCase();
