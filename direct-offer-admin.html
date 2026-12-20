@@ -367,7 +367,7 @@ async function newOffer() {
 }
 
 // 🆕 Dono admin emails (Firebase Rules me bhi yahi 2 email admin hain)
-const ADMIN_EMAILS = ["admin@rndstaking.com", "randigital236@gmail.com"];
+const ADMIN_EMAILS = ["randigital236@gmail.com"];  // v25: one admin only
 const isAdminEmail = email => ADMIN_EMAILS.includes(String(email || "").trim().toLowerCase());
 
 let purchases = {};
