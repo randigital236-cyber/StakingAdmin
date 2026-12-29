@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Lifetime Offer Income — Admin Panel</title>
+<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+<link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>💰</text></svg>">
+<style>
+:root { color-scheme: dark; --bg: #080e1a; --panel: #132237; --line: #263b58; --muted: #93a4bd; --gold: #fbbf24; }
+* { box-sizing: border-box; font-family: Inter, system-ui, sans-serif; }
+body { margin: 0; background: var(--bg); color: #edf3ff; min-height: 100vh; }
+.navbar-custom { background: #0b1424; border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 10; }
+.wrap { max-width: 1700px; margin: auto; padding: 24px 16px; }
+.panel, .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 18px; margin-bottom: 20px; }
+.stat { height: 100%; text-align: center; }
+.stat-num { font-weight: 800; font-size: clamp(1.2rem, 2vw, 2rem); overflow-wrap: anywhere; }
+.stat-label { color: var(--muted); font-size: .8rem; margin-top: 5px; }
+.section-title { font-size: 1.05rem; font-weight: 800; border-bottom: 1px solid var(--line); padding-bottom: 12px; margin-bottom: 14px; }
+.table-responsive { max-height: 70vh; overflow: auto; -webkit-overflow-scrolling: touch; }
+.table-responsive > .table { min-width: 1100px; }
+.table { --bs-table-bg: transparent; --bs-table-color: #edf3ff; --bs-table-border-color: var(--line); margin: 0; }
+.table thead th { position: sticky; top: 0; background: #14243a; color: #b9c8df; white-space: nowrap; z-index: 1; font-size: .78rem; cursor: pointer; user-select: none; }
+.table td { vertical-align: middle; font-size: .84rem; white-space: nowrap; }
+.table td:first-child { white-space: normal; min-width: 170px; }
+.muted, .small-note { color: var(--muted); }
+.small-note { font-size: .78rem; }
+.mono { font-family: ui-monospace, monospace !important; overflow-wrap: anywhere; }
+.form-control, .form-select { background: #0c1728; color: #edf3ff; border-color: #304560; }
+.form-control:focus, .form-select:focus { background: #0c1728; color: white; border-color: #4b91e2; box-shadow: none; }
+.form-control::placeholder { color: #6f829f; }
+.gold { color: var(--gold); }
+.auth-screen { display: flex; justify-content: center; align-items: center; min-height: 100vh; padding: 16px; color: var(--muted); }
+.auth-box { width: 100%; max-width: 440px; background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 26px; color: #edf3ff; }
+.tag { display: inline-block; padding: 4px 12px; border-radius: 99px; font-size: .74rem; font-weight: 700; color: var(--gold); background: rgba(251,191,36,.12); border: 1px solid rgba(251,191,36,.3); }
+.modal-content { background: var(--panel); color: #edf3ff; border: 1px solid var(--line); }
+.modal-header, .modal-footer { border-color: var(--line); }
+.of-row { display: flex; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.of-row:last-child { border-bottom: 0; }
+.of-row small { display: block; color: var(--muted); font-size: .74rem; }
+.of-amt { text-align: right; }
+.of-amt b { color: var(--gold); }
+@media (max-width: 576px) { .wrap { padding: 14px 10px; } .panel, .stat { padding: 13px; } }
+</style>
+</head>
+<body>
+
+<div id="authScreen" class="auth-screen">
+  <div id="authBox" class="auth-box text-center">
+    <div class="spinner-border text-success mb-3" role="status"></div>
+    <div>Checking authentication...</div>
+  </div>
+</div>
+
+<div id="mainContent" style="display: none;">
+  <nav class="navbar navbar-custom py-3">
+    <div class="container-fluid px-3 d-flex justify-content-between gap-3 flex-wrap">
+      <div class="d-flex gap-3 flex-wrap">
+        <a class="navbar-brand text-white fw-bold text-decoration-none" href="index%20admin.html"><i class="bi bi-arrow-left me-2"></i>Main Admin</a>
+        <a class="btn btn-outline-success btn-sm align-self-center" href="direct-offer-admin.html"><i class="bi bi-gift me-1"></i>Current Offer Admin</a>
+      </div>
+      <div class="fw-bold gold align-self-center"><i class="bi bi-cash-coin me-2"></i>Lifetime Offer Income</div>
+      <div class="d-flex align-items-center gap-2 flex-wrap">
+        <span id="adminEmail" class="small-note"></span>
+        <button id="csvBtn" class="btn btn-outline-warning btn-sm"><i class="bi bi-download me-1"></i>CSV</button>
+        <button id="refreshBtn" class="btn btn-outline-info btn-sm"><i class="bi bi-arrow-clockwise me-1"></i>Refresh</button>
+        <button id="logoutBtn" class="btn btn-outline-danger btn-sm"><i class="bi bi-box-arrow-right me-1"></i>Logout</button>
+      </div>
+    </div>
+  </nav>
+
+  <main class="wrap">
+    <div id="pageError" class="alert alert-warning" style="display:none;white-space:pre-wrap"></div>
+    <div class="small-note mb-3">
+      <span class="tag">Extra income · not counted in the 3X limit</span>
+      &nbsp;Read only — this page only adds up what is saved in Firebase for every Direct Offer. It changes nothing.
+      Data that was deleted earlier is not counted.
+    </div>
+
+    <div class="row g-3 mb-3">
+      <div class="col-6 col-xl-3"><div class="stat"><div id="sUsers" class="stat-num text-info">—</div><div class="stat-label">Users with offer income</div></div></div>
+      <div class="col-6 col-xl-3"><div class="stat"><div id="sEarned" class="stat-num gold">—</div><div class="stat-label">Total offer income</div></div></div>
+      <div class="col-6 col-xl-3"><div class="stat"><div id="sPaid" class="stat-num text-success">—</div><div class="stat-label">Received (paid by admin)</div></div></div>
+      <div class="col-6 col-xl-3"><div class="stat"><div id="sPending" class="stat-num text-warning">—</div><div class="stat-label">In process · <span id="sLeft">—</span> not withdrawn</div></div></div>
+    </div>
+
+    <section class="panel">
+      <div class="section-title d-flex justify-content-between flex-wrap gap-2">
+        <span><i class="bi bi-people-fill gold me-2"></i>Users — Direct Offer income since joining</span>
+        <span id="offerCount" class="small-note"></span>
+      </div>
+      <div class="row g-2 mb-3">
+        <div class="col-md-6"><input id="search" class="form-control" placeholder="Search name, username, email, UID..."></div>
+        <div class="col-md-3">
+          <select id="sortBy" class="form-select">
+            <option value="paid">Sort: Received (high → low)</option>
+            <option value="earned">Sort: Total income (high → low)</option>
+            <option value="pending">Sort: In process (high → low)</option>
+            <option value="left">Sort: Not withdrawn (high → low)</option>
+            <option value="name">Sort: Name (A → Z)</option>
+          </select>
+        </div>
+      </div>
+      <div class="table-responsive">
+        <table class="table table-hover">
+          <thead>
+            <tr>
+              <th>Name</th><th>Username / Email</th><th>UID</th><th>Offers</th>
+              <th>Total Income</th><th>Received</th><th>In Process</th><th>Not Withdrawn</th><th></th>
+            </tr>
+          </thead>
+          <tbody id="body"><tr><td colspan="9" class="text-center muted py-4">Loading...</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- Details -->
+<div class="modal fade" id="detailModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered modal-dialog-scrollable">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="dTitle">User</h5>
+        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body" id="dBody"></div>
+    </div>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+<script type="module">
+// ============================================================
+// OFFER-INCOME-ADMIN — v1 (29 Dec 2026)  READ ONLY
+//   For every offer in direct_offer/list:
+//     config            → name + dates
+//     user_claims/{uid} → reward earned by the user in that offer
+//     withdrawals       → paid / pending / approved (rejected not counted)
+//   Same numbers as the user's Earning Overview card. "Details" also reads
+//   users/{uid}/offer_transactions (history of offers whose data is gone).
+//   No write anywhere. No Firebase Rules change (admin can already read).
+// ============================================================
+import { initializeApp, getApps } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js";
+import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
+import { getDatabase, ref, get } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-database.js";
+
+const firebaseConfig = {
+  apiKey: "AIzaSyAz-TLmOhiy-_vHHmIjW8gyIOqTR_PT9o0",
+  authDomain: "rnd2-70080.firebaseapp.com",
+  databaseURL: "https://rnd2-70080-default-rtdb.asia-southeast1.firebasedatabase.app",
+  projectId: "rnd2-70080",
+  storageBucket: "rnd2-70080.firebasestorage.app",
+  messagingSenderId: "468625887938",
+  appId: "1:468625887938:web:5cb4ddbcf31b6fc0a4615b",
+  measurementId: "G-ELVJD5NQKB"
+};
+const app = getApps().length ? getApps()[0] : initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getDatabase(app);
+
+const ADMIN_EMAILS = ["randigital236@gmail.com"];
+const OFFER_ROOT = "direct_offer";
+const ID_RE = /^[a-z0-9_]{3,40}$/;
+
+const $ = id => document.getElementById(id);
+const num = v => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
+const money = n => "$" + num(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fDate = t => t ? new Date(Number(t)).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric", timeZone: "Asia/Kolkata" }) : "";
+const val = async path => { try { return (await get(ref(db, path))).val(); } catch (e) { return null; } };
+
+let offers = [];            // [{ id, name, start, end }]
+let users = {};             // uid -> { uid, perOffer: { id: {earned,paid,pending,claimed} }, earned, paid, pending, left }
+let names = {};             // uid -> { name, username, email }
+let busy = false;
+
+// ---------------- auth ----------------
+function showAuth(html) { $("mainContent").style.display = "none"; $("authScreen").style.display = "flex"; $("authBox").innerHTML = html; }
+function showLogin(msg = "") {
+  showAuth(`<h5 class="fw-bold mb-1"><i class="bi bi-shield-lock text-success me-2"></i>Admin Login</h5>
+    <div class="small-note mb-3">Sirf admin account se login karein.</div>
+    ${msg ? `<div class="alert alert-danger py-2 small">${esc(msg)}</div>` : ""}
+    <form id="lf" class="text-start">
+      <input id="le" type="email" class="form-control mb-2" placeholder="Admin email" autocomplete="username" required>
+      <input id="lp" type="password" class="form-control mb-3" placeholder="Password" autocomplete="current-password" required>
+      <button id="lb" class="btn btn-success w-100" type="submit">Login</button>
+    </form>`);
+  $("lf").addEventListener("submit", async e => {
+    e.preventDefault(); $("lb").disabled = true; $("lb").textContent = "Logging in...";
+    try { await signInWithEmailAndPassword(auth, $("le").value.trim(), $("lp").value); }
+    catch (err) { showLogin("Login failed: " + (err.code || err.message)); }
+  });
+}
+onAuthStateChanged(auth, async user => {
+  if (!user) { showLogin(); return; }
+  if (!ADMIN_EMAILS.includes(String(user.email || "").toLowerCase())) {
+    showAuth(`<h5 class="fw-bold text-danger mb-2">Access Denied</h5><div class="small mb-3">Ye account admin nahi hai.</div><button id="dl" class="btn btn-outline-light w-100">Logout</button>`);
+    $("dl").addEventListener("click", () => signOut(auth));
+    return;
+  }
+  $("authScreen").style.display = "none";
+  $("mainContent").style.display = "block";
+  $("adminEmail").textContent = user.email;
+  load();
+});
+
+// ---------------- data ----------------
+async function load() {
+  if (busy) return;
+  busy = true;
+  $("body").innerHTML = `<tr><td colspan="9" class="text-center muted py-4"><span class="spinner-border spinner-border-sm me-2"></span>Loading all offers...</td></tr>`;
+  try {
+    const list = (await val(`${OFFER_ROOT}/list`)) || {};
+    const ids = Object.keys(list).filter(id => ID_RE.test(id));
+    const parts = await Promise.all(ids.map(async id => {
+      const [cfg, claims, wds] = await Promise.all([val(`${OFFER_ROOT}/${id}/config`), val(`${OFFER_ROOT}/${id}/user_claims`), val(`${OFFER_ROOT}/${id}/withdrawals`)]);
+      return { id, cfg: cfg || {}, claims: claims || {}, wds: wds || {}, name: String((cfg && cfg.name) || list[id] || id) };
+    }));
+    offers = parts.map(p => ({ id: p.id, name: p.name, start: num(p.cfg.start), end: num(p.cfg.end) })).sort((a, b) => b.end - a.end);
+    users = {};
+    const U = uid => (users[uid] = users[uid] || { uid, perOffer: {} });
+    const O = (u, id) => (u.perOffer[id] = u.perOffer[id] || { claimed: 0, paid: 0, pending: 0 });
+    for (const p of parts) {
+      for (const [uid, items] of Object.entries(p.claims)) {
+        const o = O(U(uid), p.id);
+        Object.values(items || {}).forEach(c => { o.claimed += num(c && c.reward); });
+      }
+      for (const w of Object.values(p.wds)) {
+        if (!w || !w.userId) continue;
+        const st = String(w.status || "pending").toLowerCase();
+        const o = O(U(w.userId), p.id);
+        if (st === "paid") o.paid += num(w.amount);
+        else if (st === "pending" || st === "approved") o.pending += num(w.amount);
+        if (w.username && !names[w.userId]) names[w.userId] = { username: w.username, email: w.email || "" };
+      }
+    }
+    for (const u of Object.values(users)) {
+      u.earned = u.paid = u.pending = u.left = 0; u.count = 0;
+      for (const o of Object.values(u.perOffer)) {
+        o.earned = Math.max(o.claimed, o.paid + o.pending);
+        o.left = Math.max(0, o.earned - o.paid - o.pending);
+        u.earned += o.earned; u.paid += o.paid; u.pending += o.pending; u.left += o.left;
+        if (o.earned > 0.004) u.count++;
+      }
+    }
+    Object.keys(users).forEach(uid => { if (!(users[uid].earned > 0.004)) delete users[uid]; });
+    $("offerCount").textContent = `${offers.length} offer${offers.length === 1 ? "" : "s"} found: ${offers.map(o => o.name).join(", ")}`;
+    render();
+    await loadNames(Object.keys(users));
+    render();
+  } catch (e) {
+    $("pageError").style.display = "block";
+    $("pageError").textContent = "Could not load: " + (e.code || e.message);
+  } finally { busy = false; }
+}
+
+async function loadNames(uids) {
+  const need = uids.filter(u => !names[u] || !names[u].name);
+  for (let i = 0; i < need.length; i += 10) {
+    const part = need.slice(i, i + 10);
+    await Promise.all(part.map(async uid => {
+      const [n, un, em] = await Promise.all([val(`users/${uid}/name`), val(`users/${uid}/username`), val(`users/${uid}/email`)]);
+      names[uid] = { name: n || "", username: un || (names[uid] && names[uid].username) || "", email: em || (names[uid] && names[uid].email) || "" };
+    }));
+  }
+}
+const nameOf = uid => (names[uid] && (names[uid].name || names[uid].username)) || "Unknown user";
+
+// ---------------- render ----------------
+function rows() {
+  const q = $("search").value.trim().toLowerCase();
+  const by = $("sortBy").value;
+  return Object.values(users)
+    .filter(u => { const n = names[u.uid] || {}; return !q || [u.uid, n.name, n.username, n.email].join(" ").toLowerCase().includes(q); })
+    .sort((a, b) => by === "name" ? nameOf(a.uid).localeCompare(nameOf(b.uid)) : (b[by] - a[by]));
+}
+
+function render() {
+  const all = Object.values(users);
+  const t = all.reduce((a, u) => ({ e: a.e + u.earned, p: a.p + u.paid, w: a.w + u.pending, l: a.l + u.left }), { e: 0, p: 0, w: 0, l: 0 });
+  $("sUsers").textContent = all.length.toLocaleString();
+  $("sEarned").textContent = money(t.e);
+  $("sPaid").textContent = money(t.p);
+  $("sPending").textContent = money(t.w);
+  $("sLeft").textContent = money(t.l);
+  const list = rows();
+  $("body").innerHTML = list.length ? list.map(u => {
+    const n = names[u.uid] || {};
+    return `<tr>
+      <td><strong>${esc(nameOf(u.uid))}</strong></td>
+      <td>${esc(n.username || "—")}<div class="muted small">${esc(n.email || "")}</div></td>
+      <td class="mono small">${esc(u.uid)}</td>
+      <td><span class="badge bg-secondary">${u.count}</span></td>
+      <td class="gold fw-bold">${money(u.earned)}</td>
+      <td class="text-success fw-bold">${money(u.paid)}</td>
+      <td class="${u.pending > 0 ? "text-warning" : "muted"}">${money(u.pending)}</td>
+      <td class="${u.left > 0.004 ? "" : "muted"}">${money(u.left)}</td>
+      <td><button class="btn btn-outline-info btn-sm" data-uid="${esc(u.uid)}"><i class="bi bi-eye me-1"></i>Details</button></td>
+    </tr>`;
+  }).join("") : `<tr><td colspan="9" class="text-center muted py-4">No offer income found.</td></tr>`;
+}
+
+async function showDetails(uid) {
+  const u = users[uid]; if (!u) return;
+  $("dTitle").textContent = nameOf(uid);
+  const offerRows = offers.filter(o => u.perOffer[o.id] && u.perOffer[o.id].earned > 0.004).map(o => {
+    const x = u.perOffer[o.id];
+    return `<div class="of-row"><div><b>${esc(o.name)}</b><small>${esc(fDate(o.start))}${o.start ? " – " : ""}${esc(fDate(o.end))}</small></div>
+      <div class="of-amt"><b>${money(x.earned)}</b><small class="text-success">Received ${money(x.paid)}</small>${x.pending > 0 ? `<small class="text-warning">In process ${money(x.pending)}</small>` : ""}${x.left > 0.004 ? `<small>Not withdrawn ${money(x.left)}</small>` : ""}</div></div>`;
+  }).join("");
+  $("dBody").innerHTML = `<div class="small-note mb-2 mono">${esc(uid)}</div>${offerRows}<div id="dExtra" class="small-note mt-3"><span class="spinner-border spinner-border-sm me-1"></span>Checking user history...</div>`;
+  bootstrap.Modal.getOrCreateInstance($("detailModal")).show();
+  // Offers whose own data is gone but the user's history still has the payment
+  const txs = (await val(`users/${uid}/offer_transactions`)) || {};
+  const knownNames = new Set(offers.map(o => o.name.toLowerCase()));
+  const extra = {};
+  Object.values(txs).forEach(t => {
+    if (!t || t.type !== "direct_offer_withdrawal") return;
+    const name = String(t.subtype || "Direct Offer").replace(/\s*Withdrawal$/i, "").trim() || "Direct Offer";
+    if (knownNames.has(name.toLowerCase())) return;
+    const st = String(t.status || "pending").toLowerCase();
+    const e = (extra[name] = extra[name] || { paid: 0, pending: 0, at: 0 });
+    if (st === "paid") e.paid += num(t.amount); else if (st === "pending" || st === "approved") e.pending += num(t.amount);
+    e.at = Math.max(e.at, num(t.timestamp));
+  });
+  const ex = Object.entries(extra).filter(([, e]) => e.paid + e.pending > 0.004);
+  $("dExtra").innerHTML = ex.length
+    ? `<div class="fw-bold text-white mb-1">From the user's own history (offer data no longer in Firebase):</div>` + ex.map(([n, e]) => `<div class="of-row"><div><b>${esc(n)}</b><small>${esc(fDate(e.at))}</small></div><div class="of-amt"><b>${money(e.paid + e.pending)}</b><small class="text-success">Received ${money(e.paid)}</small></div></div>`).join("") + `<div class="mt-2">This amount is also shown on the user's Earning Overview, but not in the table totals.</div>`
+    : "No extra history.";
+}
+
+function csv() {
+  const head = ["Name", "Username", "Email", "UID", "Offers", "Total Income", "Received", "In Process", "Not Withdrawn"];
+  const lines = [head].concat(rows().map(u => { const n = names[u.uid] || {}; return [nameOf(u.uid), n.username || "", n.email || "", u.uid, u.count, u.earned.toFixed(2), u.paid.toFixed(2), u.pending.toFixed(2), u.left.toFixed(2)]; }));
+  const text = lines.map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(",")).join("\n");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], { type: "text/csv" }));
+  a.download = `offer-income-${new Date().toISOString().slice(0, 10)}.csv`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+$("search").addEventListener("input", render);
+$("sortBy").addEventListener("change", render);
+$("body").addEventListener("click", e => { const b = e.target.closest("button[data-uid]"); if (b) showDetails(b.dataset.uid); });
+$("refreshBtn").addEventListener("click", () => { names = {}; load(); });
+$("csvBtn").addEventListener("click", csv);
+$("logoutBtn").addEventListener("click", () => signOut(auth));
+</script>
+</body>
+</html>
