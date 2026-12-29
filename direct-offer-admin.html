@@ -240,7 +240,7 @@ const db = getDatabase(app);
 //   direct_offer/{id}/…         = purchases, user_claims, rewards,
 //                                 withdrawals, user_withdrawals, transactions
 // First open: the Happy New Year Offer 2027 is created automatically
-// (15% of $100+ direct packages, 1–10 Jan 2027, withdrawal from 11 Jan).
+// (15% of $50+ direct packages, 1–10 Jan 2027, withdrawal from 11 Jan).
 // Approve / reject / paid flow is unchanged from v6.
 // ------------------------------------------------------------
 const OFFER_ROOT = "direct_offer";
@@ -252,7 +252,7 @@ const OFFER_ROOT = "direct_offer";
 const DEFAULT_OFFER = {
   id: "new_year_2027",
   config: {
-    name: "Happy New Year Offer 2027", title: "🎆 Happy New Year Offer", percent: 15, minPackage: 100, minWithdraw: 1,
+    name: "Happy New Year Offer 2027", title: "🎆 Happy New Year Offer", percent: 15, minPackage: 50, minWithdraw: 1,
     start: Date.parse("2027-01-01T00:00:00+05:30"),
     end: Date.parse("2027-01-10T23:59:59.999+05:30"),
     withdrawFrom: Date.parse("2027-01-11T00:00:00+05:30"),
