@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Direct Offer — Admin Panel</title>
+<title>Happy New Year Offer 2027 — Admin Panel</title>
 <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
 <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -66,7 +66,6 @@ body { margin: 0; background: var(--bg); color: #edf3ff; min-height: 100vh; }
       </a>
       <div class="fw-bold text-success">
         <i class="bi bi-gift me-2"></i><span id="campaignTitle">Offer Admin</span>
-        <select id="campaignSelect" class="form-select form-select-sm d-inline-block ms-2" style="width:auto;max-width:260px;" aria-label="Choose offer"></select>
       </div>
       <div class="d-flex align-items-center gap-2 flex-wrap">
         <span id="adminEmail" class="small-note"></span>
@@ -102,6 +101,7 @@ body { margin: 0; background: var(--bg); color: #edf3ff; min-height: 100vh; }
         <div class="col-md-3"><label class="small-note">Top title (website)</label><input id="cfgTitle" class="form-control" maxlength="40"></div>
         <div class="col-6 col-md-2"><label class="small-note">Reward % of package</label><input id="cfgPercent" type="number" min="0.1" max="100" step="0.1" class="form-control"></div>
         <div class="col-6 col-md-3"><label class="small-note">Min. withdrawal ($)</label><input id="cfgMinW" type="number" min="1" step="1" class="form-control"></div>
+        <div class="col-6 col-md-3"><label class="small-note">Min. package to count ($) <span class="text-warning">— 0 = all</span></label><input id="cfgMinPkg" type="number" min="0" step="1" class="form-control"></div>
         <div class="col-md-4"><label class="small-note">Start (India time)</label><input id="cfgStart" type="datetime-local" class="form-control"></div>
         <div class="col-md-4"><label class="small-note">End (India time)</label><input id="cfgEnd" type="datetime-local" class="form-control"></div>
         <div class="col-md-4"><label class="small-note">Withdrawal opens (India time)</label><input id="cfgWFrom" type="datetime-local" class="form-control"></div>
@@ -110,9 +110,9 @@ body { margin: 0; background: var(--bg); color: #edf3ff; min-height: 100vh; }
         <label class="small"><input id="cfgWOpen" type="checkbox" class="form-check-input me-1"> Withdrawal allowed (from the date above)</label>
         <label class="small"><input id="cfgActive" type="checkbox" class="form-check-input me-1"> Show this offer on the website</label>
         <button id="cfgSave" class="btn btn-success btn-sm"><i class="bi bi-save me-1"></i>Save settings</button>
-        <button id="cfgNew" class="btn btn-outline-info btn-sm"><i class="bi bi-plus-circle me-1"></i>New offer</button>
+
       </div>
-      <div class="small-note mt-2">Reward = this % of every package bought by a user's <b>direct</b> referrals between Start and End. Firebase Rules read these same settings, so no rule change is needed for a new offer.</div>
+      <div class="small-note mt-2">Reward = this % of every package bought by a user's <b>direct</b> referrals between Start and End. Packages below "Min. package" do not count (claims below it are hidden here and flagged). Firebase Rules read these same settings, so no rule change is needed for a new offer. This page shows <b>only</b> the Happy New Year 2027 offer (saved under <span class="mono">direct_offer/new_year_2027</span>); old offer data is not shown.</div>
     </section>
 
     <!-- Stats Row -->
@@ -238,18 +238,23 @@ const db = getDatabase(app);
 //                                   withdrawFrom, withdrawOpen, minWithdraw }
 //   direct_offer/{id}/…         = purchases, user_claims, rewards,
 //                                 withdrawals, user_withdrawals, transactions
-// First open: if the Christmas Offer 2026 is not set up yet, it is created
-// automatically (10%, 15–25 Dec, withdrawal from 26 Dec) and shown on site.
+// First open: the Happy New Year Offer 2027 is created automatically
+// (15% of $100+ direct packages, 1–10 Jan 2027, withdrawal from 11 Jan).
 // Approve / reject / paid flow is unchanged from v6.
 // ------------------------------------------------------------
 const OFFER_ROOT = "direct_offer";
+// v8 (2026-12-29): ONLY the Happy New Year Offer 2027 is managed here.
+// Its data lives in its own place: direct_offer/new_year_2027/… (config, purchases,
+// user_claims, rewards, withdrawals, user_withdrawals, transactions).
+// Old offers (e.g. christmas_2026) are never read or shown. Same general rule
+// direct_offer/$offer → no Firebase Rules change.
 const DEFAULT_OFFER = {
-  id: "christmas_2026",
+  id: "new_year_2027",
   config: {
-    name: "Christmas Offer 2026", title: "🎄 Christmas Offer", percent: 10, minWithdraw: 1,
-    start: Date.parse("2026-12-15T00:00:00+05:30"),
-    end: Date.parse("2026-12-25T23:59:59.999+05:30"),
-    withdrawFrom: Date.parse("2026-12-26T00:00:00+05:30"),
+    name: "Happy New Year Offer 2027", title: "🎆 Happy New Year Offer", percent: 15, minPackage: 100, minWithdraw: 1,
+    start: Date.parse("2027-01-01T00:00:00+05:30"),
+    end: Date.parse("2027-01-10T23:59:59.999+05:30"),
+    withdrawFrom: Date.parse("2027-01-11T00:00:00+05:30"),
     withdrawOpen: true
   }
 };
@@ -258,7 +263,6 @@ let CAMPAIGN_ID = CAMPAIGN.id;
 let P = `${OFFER_ROOT}/${CAMPAIGN_ID}`;
 let activeId = null;
 let cfgCache = {};
-const urlC = new URLSearchParams(location.search).get("c");
 const ID_RE = /^[a-z0-9_]{3,40}$/;
 
 // datetime-local (India time) <-> ms
@@ -273,34 +277,33 @@ function fromLocalInput(v) {
 }
 
 async function initOffers() {
-  const [activeSnap, listSnap, defSnap] = await Promise.all([
-    get(ref(db, `${OFFER_ROOT}/active`)), get(ref(db, `${OFFER_ROOT}/list`)), get(ref(db, `${OFFER_ROOT}/${DEFAULT_OFFER.id}/config`))
+  const [activeSnap, cfgSnap] = await Promise.all([
+    get(ref(db, `${OFFER_ROOT}/active`)), get(ref(db, `${P}/config`))
   ]);
   activeId = activeSnap.val();
-  let list = listSnap.val() || {};
-  if (!defSnap.exists()) {
-    // First time: create the Christmas Offer automatically
-    const upd = {
-      [`${OFFER_ROOT}/${DEFAULT_OFFER.id}/config`]: DEFAULT_OFFER.config,
-      [`${OFFER_ROOT}/list/${DEFAULT_OFFER.id}`]: DEFAULT_OFFER.config.name
-    };
-    if (!activeId) upd[`${OFFER_ROOT}/active`] = DEFAULT_OFFER.id;
-    await update(ref(db), upd);
-    if (!activeId) activeId = DEFAULT_OFFER.id;
-    list = { ...list, [DEFAULT_OFFER.id]: DEFAULT_OFFER.config.name };
+  if (!cfgSnap.exists()) {
+    // First open: create the New Year offer and show it on the website (timer starts)
+    await update(ref(db), {
+      [`${P}/config`]: DEFAULT_OFFER.config,
+      [`${OFFER_ROOT}/list/${CAMPAIGN_ID}`]: DEFAULT_OFFER.config.name,
+      [`${OFFER_ROOT}/active`]: CAMPAIGN_ID
+    });
+    activeId = CAMPAIGN_ID;
+  } else {
+    const c = cfgSnap.val() || {};
+    // Created earlier with the 29 Dec test dates → move to 1–10 Jan
+    if (c.start === Date.parse("2026-12-29T00:00:00+05:30")) {
+      await update(ref(db, `${P}/config`), { start: DEFAULT_OFFER.config.start, end: DEFAULT_OFFER.config.end, withdrawFrom: DEFAULT_OFFER.config.withdrawFrom });
+    }
+    if (activeId !== CAMPAIGN_ID && activeId !== "none") {
+      // An old offer was still marked live → show the New Year offer instead
+      await update(ref(db), { [`${OFFER_ROOT}/active`]: CAMPAIGN_ID });
+      activeId = CAMPAIGN_ID;
+    }
   }
-  const ids = Object.keys(list).filter(id => ID_RE.test(id));
-  const pick = (urlC && ids.includes(urlC)) ? urlC : (activeId && ids.includes(activeId) ? activeId : (ids[ids.length - 1] || DEFAULT_OFFER.id));
-  CAMPAIGN_ID = pick;
-  CAMPAIGN = { id: pick, name: String(list[pick] || pick) };
-  P = `${OFFER_ROOT}/${pick}`;
   document.title = CAMPAIGN.name + " — Admin Panel";
   $("campaignTitle").textContent = CAMPAIGN.name + " Admin";
   $("campaignName").textContent = CAMPAIGN.name;
-  const sel = $("campaignSelect");
-  sel.innerHTML = ids.map(id => `<option value="${esc(id)}"${id === pick ? " selected" : ""}>${esc(list[id] || id)}${id === activeId ? " (live)" : ""}</option>`).join("");
-  sel.hidden = ids.length < 2;
-  sel.onchange = () => { location.search = "?c=" + encodeURIComponent(sel.value); };
   await loadSettings();
 }
 
@@ -311,6 +314,7 @@ async function loadSettings() {
   $("cfgTitle").value = cfg.title || "";
   $("cfgPercent").value = cfg.percent ?? 10;
   $("cfgMinW").value = cfg.minWithdraw ?? 1;
+  $("cfgMinPkg").value = cfg.minPackage ?? 0;
   $("cfgStart").value = toLocalInput(cfg.start);
   $("cfgEnd").value = toLocalInput(cfg.end);
   $("cfgWFrom").value = toLocalInput(cfg.withdrawFrom);
@@ -326,6 +330,7 @@ async function saveSettings() {
     title: $("cfgTitle").value.trim(),
     percent: Number($("cfgPercent").value),
     minWithdraw: Math.max(1, Number($("cfgMinW").value) || 1),
+    minPackage: Math.max(0, Number($("cfgMinPkg").value) || 0),
     start: fromLocalInput($("cfgStart").value),
     end: fromLocalInput($("cfgEnd").value) + 59999,          // include the whole last minute
     withdrawFrom: fromLocalInput($("cfgWFrom").value),
@@ -349,21 +354,6 @@ async function saveSettings() {
     await loadSettings();
     alert("Saved ✔");
   } catch (e) { alert("Save failed: " + (e.code || e.message)); }
-}
-
-async function newOffer() {
-  const name = (prompt("New offer name (e.g. New Year Offer 2027):") || "").trim();
-  if (!name) return;
-  let id = name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40);
-  if (!ID_RE.test(id)) id = "offer_" + Date.now();
-  const exists = (await get(ref(db, `${OFFER_ROOT}/list/${id}`))).exists();
-  if (exists) return alert("An offer with this name already exists.");
-  const startMs = Date.now() + 86400000, endMs = startMs + 7 * 86400000;
-  await update(ref(db), {
-    [`${OFFER_ROOT}/${id}/config`]: { name, title: name, percent: 10, minWithdraw: 1, start: startMs, end: endMs, withdrawFrom: endMs + 1, withdrawOpen: true },
-    [`${OFFER_ROOT}/list/${id}`]: name
-  });
-  location.search = "?c=" + encodeURIComponent(id);
 }
 
 // 🆕 Dono admin emails (Firebase Rules me bhi yahi 2 email admin hain)
@@ -466,7 +456,6 @@ onAuthStateChanged(auth, async (user) => {
 
 $("logoutBtn")?.addEventListener("click", () => signOut(auth));
 $("cfgSave")?.addEventListener("click", () => saveSettings());
-$("cfgNew")?.addEventListener("click", () => newOffer().catch(e => alert("Could not create: " + (e.code || e.message))));
 
 // ============================================================
 // LISTENERS  (sirf campaign ka data; poora `users` node NAHI)
@@ -546,7 +535,8 @@ function displayName(uid, fallback = "") {
 function purchaseRows() {
   return Object.entries(purchases)
     .map(([id, p]) => ({ id, ...(p || {}) }))
-    .filter(p => p.directReferrerUid && p.status !== "rejected");
+    .filter(p => p.directReferrerUid && p.status !== "rejected")
+    .filter(p => !(Number(cfgCache.minPackage) > 0) || (Number(p.packageAmount) || 0) >= Number(cfgCache.minPackage));
 }
 
 function earningsByReferrer() {
