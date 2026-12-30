@@ -104,7 +104,7 @@ input[type=checkbox] { width: 17px; height: 17px; accent-color: #22c55e; }
 </div>
 
 <script type="module">
-// BOT-ACCOUNTS-ADMIN v1 (30 Dec 2026). Uses the server function adminBotSweep
+// BOT-ACCOUNTS-ADMIN v1.1 (30 Dec 2026): 100 per step, only accounts the server really changed are marked. Uses the server function adminBotSweep
 // (admin + Admin PIN). Never deletes anything.
 import { initializeApp, getApps } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js";
 import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
@@ -242,16 +242,16 @@ async function bulk(enable) {
   $("progressBox").style.display = "block";
   let done = 0, skipped = 0; const errs = [];
   try {
-    for (let i = 0; i < uids.length; i += 200) {
-      const part = uids.slice(i, i + 200);
+    for (let i = 0; i < uids.length; i += 100) {
+      const part = uids.slice(i, i + 100);
       $("progressText").textContent = `Working… ${i} / ${uids.length}`;
       const r = await call({ action: enable ? "enable" : "disable", uids: part });
       if (!r.ok) throw new Error(r.error || "Failed");
       done += num(r.done); skipped += num(r.skipped); errs.push(...(r.errors || []));
-      part.forEach(u => { const row = data.list.find(x => x.uid === u); if (row) { row.disabled = !enable; if (row.hasRecord) row.banned = !enable ? true : row.banned; } });
+      (r.doneUids || []).forEach(u => { const row = data.list.find(x => x.uid === u); if (row) { row.disabled = !enable; if (row.hasRecord) row.banned = !enable; } });
       $("bar").style.width = `${Math.round(((i + part.length) / uids.length) * 100)}%`;
     }
-    $("progressText").textContent = `✅ Done: ${done} account(s) ${enable ? "enabled" : "disabled"}${skipped ? `, ${skipped} skipped (admin)` : ""}${errs.length ? `, ${errs.length} error(s): ${errs.slice(0, 3).join(" | ")}` : ""}.`;
+    $("progressText").textContent = `✅ Done: ${done} account(s) ${enable ? "enabled" : "disabled"}${skipped ? `, ${skipped} skipped (admin)` : ""}${errs.length ? `, ${errs.length} not done (press Scan, then try again in 2 minutes): ${errs.slice(0, 3).join(" | ")}` : ""}.`;
     selected.clear(); paintStats(); render();
   } catch (e) {
     $("progressText").innerHTML = `<span class="text-danger">❌ ${esc(e.message || e.code)} — ${done} done before the error. Press "Scan" again to see the current state.</span>`;
