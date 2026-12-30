@@ -1,6 +1,11 @@
 // ============================================================
 // ADMIN PANEL - RND STAKING (v16 — v15 design + fixes, 4 Dec 2026)
 // ============================================================
+// v31 (30 Dec 2026): Quick Access + Settings list also open Deposit Review
+//   (deposit-review-admin.html) and Lifetime Offer Income. Nothing else changed.
+// v30 (22 Dec 2026): default referral levels = 10 (8/4/2/1/1/1/1/1/0.5/0.5),
+//   same as server v3.9. "Use default" in Business Settings fills all 10.
+//
 // v29 (20 Dec 2026):
 //   • Opening / reloading the panel always gets FRESH users from the
 //     server (no 3-minute old copy), so a new member or package shows
@@ -1293,6 +1298,12 @@ function renderDashboard() {
                     <a href="direct-offer-admin.html" class="btn-direct-offer">
                         <i class="bi bi-gift-fill"></i> Direct Offer
                     </a>
+                    <a href="deposit-review-admin.html" class="btn-direct-offer" style="background:rgba(34,197,94,.12);border-color:rgba(34,197,94,.45);color:#4ade80;">
+                        <i class="bi bi-shield-check"></i> Deposit Review
+                    </a>
+                    <a href="offer-income-admin.html" class="btn-direct-offer" style="background:rgba(251,191,36,.12);border-color:rgba(251,191,36,.45);color:#fbbf24;">
+                        <i class="bi bi-cash-coin"></i> Offer Income
+                    </a>
                 </div>
             </div>
 
@@ -2264,6 +2275,14 @@ function renderSettingsTab() {
                         <span class="label"><i class="bi bi-gift-fill" style="color:#a78bfa;"></i> Direct Offer</span>
                         <a href="direct-offer-admin.html" class="btn-direct-offer" style="padding:6px 14px;font-size:0.75rem;">Open →</a>
                     </div>
+                    <div class="info-row" style="padding:12px 0;display:flex;justify-content:space-between;align-items:center;">
+                        <span class="label"><i class="bi bi-shield-check" style="color:#4ade80;"></i> Deposit Review</span>
+                        <a href="deposit-review-admin.html" class="btn-direct-offer" style="padding:6px 14px;font-size:0.75rem;">Open →</a>
+                    </div>
+                    <div class="info-row" style="padding:12px 0;display:flex;justify-content:space-between;align-items:center;">
+                        <span class="label"><i class="bi bi-cash-coin" style="color:#fbbf24;"></i> Lifetime Offer Income</span>
+                        <a href="offer-income-admin.html" class="btn-direct-offer" style="padding:6px 14px;font-size:0.75rem;">Open →</a>
+                    </div>
                 </div>
             </div>
         </div>
@@ -2678,8 +2697,8 @@ const limX = () => limitSettings().multiplier + 'X';
 
 // ---------- Referral commission levels (settings/commission) ----------
 // Same checks as the server (lib/settings.js): 1–10 levels, 0–50% each,
-// total above 0 and at most 60%. Anything else → the server uses 8/4/2/1/1.
-const COMM_DEFAULT = [8, 4, 2, 1, 1];
+// total above 0 and at most 60%. Anything else → the server uses 8/4/2/1/1/1/1/1/0.5/0.5 (v3.9).
+const COMM_DEFAULT = [8, 4, 2, 1, 1, 1, 1, 1, 0.5, 0.5];   // v30: 10 levels (server v3.9 default)
 const COMM_MAX_LEVELS = 10, COMM_MAX_EACH = 50, COMM_MAX_TOTAL = 60;
 function commSaved() {
     const c = (allSettings && typeof allSettings.commission === 'object' && allSettings.commission) || {};
@@ -2928,7 +2947,7 @@ function renderCommissionCard() {
             <div class="d-flex flex-wrap gap-2 align-items-center mt-3">
                 <button type="button" class="btn btn-outline-secondary btn-sm" onclick="commAddLevel()" ${d.length >= COMM_MAX_LEVELS ? 'disabled' : ''}><i class="bi bi-plus-lg"></i> Add level</button>
                 <button type="button" class="btn btn-outline-secondary btn-sm" onclick="commRemoveLevel()" ${d.length <= 1 ? 'disabled' : ''}><i class="bi bi-dash-lg"></i> Remove last</button>
-                <button type="button" class="btn btn-outline-secondary btn-sm" onclick="commUseDefault()">Default 8/4/2/1/1</button>
+                <button type="button" class="btn btn-outline-secondary btn-sm" onclick="commUseDefault()">Default 10 levels (8/4/2/1/1/1/1/1/0.5/0.5)</button>
                 ${commEdit !== null ? '<button type="button" class="btn btn-outline-secondary btn-sm" onclick="commReset()">Cancel changes</button>' : ''}
                 <span style="font-size:0.85rem;margin-left:auto;">Total: <b id="commTotal" style="color:${err ? '#f87171' : '#34d399'}">${+total.toFixed(4)}%</b></span>
                 <button type="button" class="btn btn-success btn-sm" onclick="saveCommission()" ${limitTool.saving ? 'disabled' : ''}><i class="bi bi-save me-1"></i>Save levels</button>
