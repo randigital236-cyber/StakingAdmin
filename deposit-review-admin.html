@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Deposit Review — Admin Panel</title>
+<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+<link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🛡️</text></svg>">
+<style>
+:root { color-scheme: dark; --bg: #080e1a; --panel: #132237; --line: #263b58; --muted: #93a4bd; }
+* { box-sizing: border-box; font-family: Inter, system-ui, sans-serif; }
+body { margin: 0; background: var(--bg); color: #edf3ff; min-height: 100vh; }
+.navbar-custom { background: #0b1424; border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 10; }
+.wrap { max-width: 1300px; margin: auto; padding: 24px 16px; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 18px; margin-bottom: 18px; }
+.muted, .small-note { color: var(--muted); } .small-note { font-size: .8rem; }
+.mono { font-family: ui-monospace, monospace !important; word-break: break-all; }
+.form-control, .form-select { background: #0c1728; color: #edf3ff; border-color: #304560; }
+.form-control:focus { background: #0c1728; color: #fff; border-color: #4b91e2; box-shadow: none; }
+.rv { border: 1px solid var(--line); border-radius: 14px; padding: 16px; margin-bottom: 14px; background: #0f1c30; }
+.rv.open { border-color: #b98a1c; }
+.rv-top { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; align-items: flex-start; }
+.amt { font-size: 1.4rem; font-weight: 800; color: #ffd66b; }
+.st { display: inline-block; border-radius: 30px; padding: 3px 10px; font-size: .74rem; font-weight: 700; text-transform: capitalize; }
+.st-open { background: #624d1d; color: #ffd66b; } .st-approved { background: #173f31; color: #70e6a7; } .st-rejected { background: #54272d; color: #ff9ca6; } .st-approving { background: #153e52; color: #79d7ff; }
+.claim { display: grid; grid-template-columns: minmax(0,1.4fr) minmax(0,1.4fr) auto; gap: 12px; align-items: center; padding: 10px 0; border-top: 1px solid var(--line); }
+.claim b { display: block; } .claim small { display: block; color: var(--muted); font-size: .76rem; }
+.flag { display: inline-block; margin-top: 3px; border-radius: 8px; padding: 2px 8px; font-size: .72rem; font-weight: 700; background: #1c2f49; color: #b9c8df; }
+.flag.bad { background: #5a2a1d; color: #ffb08a; } .flag.good { background: #173f31; color: #70e6a7; }
+.auth-screen { display: flex; justify-content: center; align-items: center; min-height: 100vh; padding: 16px; color: var(--muted); }
+.auth-box { width: 100%; max-width: 440px; background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 26px; color: #edf3ff; }
+@media (max-width: 700px) { .claim { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div id="authScreen" class="auth-screen"><div id="authBox" class="auth-box text-center"><div class="spinner-border text-success mb-3"></div><div>Checking authentication...</div></div></div>
+
+<div id="mainContent" style="display:none">
+  <nav class="navbar navbar-custom py-3">
+    <div class="container-fluid px-3 d-flex justify-content-between gap-3 flex-wrap">
+      <a class="navbar-brand text-white fw-bold text-decoration-none" href="index%20admin.html"><i class="bi bi-arrow-left me-2"></i>Main Admin</a>
+      <div class="fw-bold text-warning align-self-center"><i class="bi bi-shield-check me-2"></i>Deposit Review</div>
+      <div class="d-flex align-items-center gap-2 flex-wrap">
+        <span id="adminEmail" class="small-note"></span>
+        <button id="refreshBtn" class="btn btn-outline-info btn-sm"><i class="bi bi-arrow-clockwise me-1"></i>Refresh</button>
+        <button id="logoutBtn" class="btn btn-outline-danger btn-sm"><i class="bi bi-box-arrow-right me-1"></i>Logout</button>
+      </div>
+    </div>
+  </nav>
+  <main class="wrap">
+    <div id="pageError" class="alert alert-warning" style="display:none;white-space:pre-wrap"></div>
+    <div class="panel small-note">
+      These deposits are <b>real USDT transfers on the blockchain</b>, but they were <b>not added automatically</b> because something did not match
+      (no deposit request before sending, sender wallet of another account, big amount, new account …).
+      Check the <b>sender wallet</b> on BscScan and approve the deposit for the <b>right user</b>. A deposit can be approved only once.
+      <br>Nothing is added to any wallet until you press Approve. Every action needs the Admin PIN.
+    </div>
+    <ul class="nav nav-pills mb-3 gap-2">
+      <li class="nav-item"><button class="btn btn-warning btn-sm" id="tabReview"><i class="bi bi-hourglass-split me-1"></i>Needs check</button></li>
+      <li class="nav-item"><button class="btn btn-outline-info btn-sm" id="tabAuto"><i class="bi bi-lightning-charge me-1"></i>Recent automatic deposits</button></li>
+    </ul>
+    <div id="autoBox" style="display:none">
+      <div class="panel small-note">Deposits that were added <b>automatically</b> (newest first). If you find a wrong one, press <b>Reverse</b>: the amount is taken back from the user's Deposit Wallet (only if the user still has it) and the hash can never be used again.</div>
+      <input id="autoSearch" class="form-control mb-3" style="max-width:420px" placeholder="Search name, UID, hash...">
+      <div id="autoList" class="muted">Loading...</div>
+    </div>
+    <div id="reviewBox">
+    <div class="d-flex gap-2 flex-wrap mb-3">
+      <select id="filter" class="form-select" style="max-width:220px">
+        <option value="open">Open (to check)</option><option value="rejected">Rejected</option><option value="approved">Approved</option><option value="all">All</option>
+      </select>
+      <input id="search" class="form-control" style="max-width:420px" placeholder="Search hash, sender wallet, email, UID...">
+      <span id="count" class="small-note align-self-center"></span>
+    </div>
+    <div id="list"><div class="muted">Loading...</div></div>
+    </div>
+
+    <section class="panel mt-4">
+      <div class="fw-bold mb-2"><i class="bi bi-building-lock me-2"></i>Company wallets (never credited to users)</div>
+      <div class="small-note mb-2">One address per line — e.g. the hot wallet and any wallet of the company that sends USDT to the deposit address. Transfers from these wallets are never added to a user.</div>
+      <textarea id="cw" class="form-control mono" rows="4" placeholder="0x..."></textarea>
+      <button id="cwSave" class="btn btn-warning btn-sm mt-2"><i class="bi bi-save me-1"></i>Save company wallets</button>
+    </section>
+  </main>
+</div>
+
+<script type="module">
+// DEPOSIT-REVIEW-ADMIN v1 (30 Dec 2026). Reads depositReviews (admin-only rule),
+// actions go through the server function adminDepositReview (admin + Admin PIN).
+import { initializeApp, getApps } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js";
+import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
+import { getDatabase, ref, get, query, orderByChild, limitToLast } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-database.js";
+import { getFunctions, httpsCallable } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-functions.js";
+
+const firebaseConfig = {
+  apiKey: "AIzaSyAz-TLmOhiy-_vHHmIjW8gyIOqTR_PT9o0",
+  authDomain: "rnd2-70080.firebaseapp.com",
+  databaseURL: "https://rnd2-70080-default-rtdb.asia-southeast1.firebasedatabase.app",
+  projectId: "rnd2-70080",
+  storageBucket: "rnd2-70080.firebasestorage.app",
+  messagingSenderId: "468625887938",
+  appId: "1:468625887938:web:5cb4ddbcf31b6fc0a4615b",
+  measurementId: "G-ELVJD5NQKB"
+};
+const app = getApps().length ? getApps()[0] : initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getDatabase(app);
+const fns = getFunctions(app, "asia-southeast1");
+const ADMIN_EMAILS = ["randigital236@gmail.com"];
+
+const $ = id => document.getElementById(id);
+const num = v => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
+const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fdt = t => t ? new Date(Number(t)).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) : "—";
+const ago = t => { if (!t) return "—"; const h = (Date.now() - Number(t)) / 3600000; return h < 48 ? `${h.toFixed(1)} hours` : `${Math.floor(h / 24)} days`; };
+const val = async p => { try { return (await get(ref(db, p))).val(); } catch (e) { return null; } };
+const REASON = {
+  no_matching_request: ["No deposit request before sending", "bad"],
+  request_too_close: ["Request made < 1 min before the transfer", "bad"],
+  other_account_same_request: ["Another account made the same request", ""],
+  wallet_linked_to_other_account: ["Sender wallet belongs to another account", "bad"],
+  big_amount: ["Big amount (≥ $1000)", ""],
+  new_account_big_amount: ["New account + big amount", ""],
+  already_in_review: ["Hash was already under review", ""],
+  no_sender: ["Sender not readable", "bad"],
+  check_error: ["Server check error", ""]
+};
+
+let reviews = {}, names = {}, pin = "";
+
+function showAuth(html) { $("mainContent").style.display = "none"; $("authScreen").style.display = "flex"; $("authBox").innerHTML = html; }
+function showLogin(msg = "") {
+  showAuth(`<h5 class="fw-bold mb-1"><i class="bi bi-shield-lock text-success me-2"></i>Admin Login</h5>
+    ${msg ? `<div class="alert alert-danger py-2 small">${esc(msg)}</div>` : ""}
+    <form id="lf" class="text-start"><input id="le" type="email" class="form-control mb-2" placeholder="Admin email" autocomplete="username" required>
+    <input id="lp" type="password" class="form-control mb-3" placeholder="Password" autocomplete="current-password" required>
+    <button id="lb" class="btn btn-success w-100" type="submit">Login</button></form>`);
+  $("lf").addEventListener("submit", async e => { e.preventDefault(); $("lb").disabled = true;
+    try { await signInWithEmailAndPassword(auth, $("le").value.trim(), $("lp").value); } catch (err) { showLogin("Login failed: " + (err.code || err.message)); } });
+}
+onAuthStateChanged(auth, async user => {
+  if (!user) { showLogin(); return; }
+  if (!ADMIN_EMAILS.includes(String(user.email || "").toLowerCase())) { showAuth(`<h5 class="text-danger">Access Denied</h5><button id="dl" class="btn btn-outline-light w-100 mt-2">Logout</button>`); $("dl").onclick = () => signOut(auth); return; }
+  $("authScreen").style.display = "none"; $("mainContent").style.display = "block"; $("adminEmail").textContent = user.email;
+  load();
+});
+
+async function load() {
+  $("list").innerHTML = `<div class="muted"><span class="spinner-border spinner-border-sm me-2"></span>Loading...</div>`;
+  const v = await (get(ref(db, "depositReviews")).then(s => s.val()).catch(e => { $("pageError").style.display = "block"; $("pageError").textContent = "Could not read depositReviews: " + (e.code || e.message) + "\nPublish Firebase Rules v38 first."; return null; }));
+  reviews = v || {};
+  const cw = (await val("settings/deposit/companyWallets")) || {};
+  $("cw").value = Object.keys(cw).join("\n");
+  const uids = new Set(); Object.values(reviews).forEach(r => Object.keys((r && r.claims) || {}).forEach(u => uids.add(u)));
+  const need = [...uids].filter(u => !names[u]);
+  for (let i = 0; i < need.length; i += 10) await Promise.all(need.slice(i, i + 10).map(async u => {
+    const [n, un, b, dep] = await Promise.all([val(`users/${u}/name`), val(`users/${u}/username`), val(`users/${u}/banned`), val(`users/${u}/depositWallet`)]);
+    names[u] = { name: n || un || "", banned: b === true || b === "true", dep: num(dep) };
+  }));
+  render();
+}
+
+function render() {
+  const f = $("filter").value, q = $("search").value.trim().toLowerCase();
+  const rows = Object.entries(reviews).map(([h, r]) => ({ h, ...(r || {}) }))
+    .filter(r => f === "all" || r.status === f || (f === "open" && r.status === "approving"))
+    .filter(r => !q || [r.h, r.from, ...Object.entries(r.claims || {}).map(([u, c]) => u + " " + (c.email || "") + " " + ((names[u] || {}).name || ""))].join(" ").toLowerCase().includes(q))
+    .sort((a, b) => num(b.createdAt) - num(a.createdAt));
+  $("count").textContent = `${rows.length} shown`;
+  $("list").innerHTML = rows.length ? rows.map(r => {
+    const claims = Object.entries(r.claims || {}).sort((a, b) => num(a[1].intentAt || 9e15) - num(b[1].intentAt || 9e15));
+    return `<div class="rv ${esc(r.status)}">
+      <div class="rv-top">
+        <div><div class="amt">${num(r.amount).toFixed(4)} USDT</div>
+          <div class="small-note">Transfer time: <b>${esc(fdt(r.blockMs))}</b> · Block ${num(r.blockNumber)}</div>
+          <div class="small-note">Sender wallet: <a class="mono" target="_blank" rel="noopener" href="https://bscscan.com/address/${esc(r.from || "")}">${esc(r.from || "unknown")}</a></div>
+          <div class="small-note">Hash: <a class="mono" target="_blank" rel="noopener" href="https://bscscan.com/tx/${esc(r.h)}">${esc(r.h)}</a></div></div>
+        <div class="text-end"><span class="st st-${esc(r.status)}">${esc(r.status)}</span>
+          ${r.status === "approved" ? `<div class="small-note mt-1">to ${esc((names[r.approvedUid] || {}).name || r.approvedUid || "")}<br>${esc(r.approvedBy || "")} · ${esc(fdt(r.approvedAt))}</div>` : ""}
+          ${r.status === "rejected" ? `<div class="small-note mt-1">${esc(fdt(r.rejectedAt))}${r.note ? "<br>" + esc(r.note) : ""}</div>` : ""}
+          ${r.status !== "approved" && r.status !== "rejected" ? `<div class="mt-2"><button class="btn btn-outline-danger btn-sm" data-act="reject" data-h="${esc(r.h)}"><i class="bi bi-x-circle me-1"></i>Reject</button></div>` : ""}</div>
+      </div>
+      <div class="small-note mt-2 mb-1">Accounts that claimed this deposit (${claims.length}):</div>
+      ${claims.map(([u, c]) => { const n = names[u] || {}; const [rt, cls] = REASON[c.reason] || [c.reason || "", ""];
+        return `<div class="claim">
+          <div><b>${esc(n.name || "Unknown")}${n.banned ? ' <span class="flag bad">banned</span>' : ""}</b><small class="mono">${esc(u)}</small><small>${esc(c.email || "")}</small></div>
+          <div><small>Account age: <b>${esc(ago(c.accountCreatedAt))}</b> · Deposit wallet $${n.dep.toFixed(2)}</small>
+            <small>Claimed: ${esc(fdt(c.at))}${c.intentAt ? ` · Request: ${esc(fdt(c.intentAt))}` : " · <b>no request</b>"}</small>
+            <span class="flag ${cls}">${esc(rt)}</span></div>
+          <div>${r.status !== "approved" ? `<button class="btn btn-success btn-sm" data-act="approve" data-h="${esc(r.h)}" data-u="${esc(u)}"><i class="bi bi-check-circle me-1"></i>Approve for this user</button>` : ""}</div>
+        </div>`; }).join("")}
+    </div>`; }).join("") : `<div class="muted">No deposits here.</div>`;
+}
+
+async function askPin() {
+  if (pin) return pin;
+  const p = prompt("Admin PIN:");
+  if (!p) return null;
+  pin = p.trim(); return pin;
+}
+async function act(data) {
+  const p = await askPin(); if (!p) return;
+  try {
+    const r = (await httpsCallable(fns, "adminDepositReview", { timeout: 60000 })({ ...data, pin: p })).data || {};
+    alert("✅ Done" + (r.amount ? ` — ${r.amount} USDT` : ""));
+    load();
+  } catch (e) {
+    if (/PIN/i.test(e.message || "")) pin = "";
+    alert("❌ " + (e.message || e.code));
+  }
+}
+$("list").addEventListener("click", e => {
+  const b = e.target.closest("button[data-act]"); if (!b) return;
+  const r = reviews[b.dataset.h] || {};
+  if (b.dataset.act === "approve") {
+    const n = (names[b.dataset.u] || {}).name || b.dataset.u;
+    if (!confirm(`Add ${num(r.amount)} USDT to "${n}"?\n\nSender wallet: ${r.from}\n\nCheck on BscScan that this wallet belongs to this user. This cannot be undone.`)) return;
+    act({ action: "approve", txHash: b.dataset.h, uid: b.dataset.u });
+  } else {
+    const note = prompt("Reject reason (only for admin notes):", "Not the user's deposit");
+    if (note === null) return;
+    act({ action: "reject", txHash: b.dataset.h, note });
+  }
+});
+$("cwSave").addEventListener("click", () => {
+  const wallets = $("cw").value.split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+  const bad = wallets.filter(w => !/^0x[a-fA-F0-9]{40}$/.test(w));
+  if (bad.length) return alert("Not valid: " + bad.join(", "));
+  if (confirm(`Save ${wallets.length} company wallet(s)?`)) act({ action: "companyWallets", wallets });
+});
+// ---- recent automatic deposits (usedTransactions, admin-only read) ----
+let autoRows = [], autoLoaded = false;
+async function loadAuto() {
+  $("autoList").innerHTML = `<span class="spinner-border spinner-border-sm me-2"></span>Loading...`;
+  try {
+    const snap = await get(query(ref(db, "usedTransactions"), orderByChild("timestamp"), limitToLast(150)));
+    const rows = []; snap.forEach(c => { const v = c.val() || {}; if (v.uid && (v.status === "completed" || v.status === "reversed")) rows.push({ h: c.key, ...v }); });
+    rows.sort((a, b) => num(b.timestamp) - num(a.timestamp));
+    const uids = [...new Set(rows.map(r => r.uid))].filter(u => !names[u] || names[u].created === undefined);
+    for (let i = 0; i < uids.length; i += 10) await Promise.all(uids.slice(i, i + 10).map(async u => {
+      const [n, un, c, dep] = await Promise.all([val(`users/${u}/name`), val(`users/${u}/username`), val(`users/${u}/createdAt`), val(`users/${u}/depositWallet`)]);
+      names[u] = { ...(names[u] || {}), name: n || un || "", created: num(c), dep: num(dep) };
+    }));
+    autoRows = rows; autoLoaded = true; renderAuto();
+  } catch (e) { $("autoList").innerHTML = `<div class="text-warning">Could not read: ${esc(e.code || e.message)} — publish Firebase Rules v38.</div>`; }
+}
+function renderAuto() {
+  const q = $("autoSearch").value.trim().toLowerCase();
+  const rows = autoRows.filter(r => !q || [r.h, r.uid, (names[r.uid] || {}).name].join(" ").toLowerCase().includes(q));
+  $("autoList").innerHTML = rows.length ? rows.map(r => { const n = names[r.uid] || {};
+    return `<div class="rv"><div class="rv-top">
+      <div><div class="amt">${num(r.amount).toFixed(4)} USDT</div>
+        <div class="small-note"><b>${esc(n.name || "Unknown")}</b> · <span class="mono">${esc(r.uid)}</span> · account age ${esc(ago(n.created))} · Deposit wallet now $${num(n.dep).toFixed(2)}</div>
+        <div class="small-note">Added: ${esc(fdt(r.completedAt || r.timestamp))}${r.approvedBy ? " · approved by " + esc(r.approvedBy) : " · automatic"} · <a class="mono" target="_blank" rel="noopener" href="https://bscscan.com/tx/${esc(r.h)}">${esc(r.h.slice(0, 18))}…</a></div></div>
+      <div class="text-end">${r.status === "reversed" ? `<span class="st st-rejected">reversed</span><div class="small-note">${esc(fdt(r.reversedAt))}</div>` : `<button class="btn btn-outline-danger btn-sm" data-rev="${esc(r.h)}"><i class="bi bi-arrow-counterclockwise me-1"></i>Reverse</button>`}</div>
+    </div></div>`; }).join("") : `<div class="muted">No deposits.</div>`;
+}
+$("autoList").addEventListener("click", e => {
+  const b = e.target.closest("button[data-rev]"); if (!b) return;
+  const r = autoRows.find(x => x.h === b.dataset.rev) || {};
+  const n = (names[r.uid] || {}).name || r.uid;
+  if (!confirm(`Take back ${num(r.amount)} USDT from "${n}"?\n\nOnly do this if the deposit is wrong / fraud. The hash can never be used again.`)) return;
+  const note = prompt("Reason (admin note):", "Fraud / not the user's deposit");
+  if (note === null) return;
+  act({ action: "reverse", txHash: r.h, note }).then(() => loadAuto());
+});
+$("autoSearch").addEventListener("input", renderAuto);
+$("tabReview").addEventListener("click", () => { $("reviewBox").style.display = ""; $("autoBox").style.display = "none"; $("tabReview").className = "btn btn-warning btn-sm"; $("tabAuto").className = "btn btn-outline-info btn-sm"; });
+$("tabAuto").addEventListener("click", () => { $("reviewBox").style.display = "none"; $("autoBox").style.display = ""; $("tabAuto").className = "btn btn-info btn-sm"; $("tabReview").className = "btn btn-outline-warning btn-sm"; if (!autoLoaded) loadAuto(); });
+
+$("filter").addEventListener("change", render);
+$("search").addEventListener("input", render);
+$("refreshBtn").addEventListener("click", () => { names = {}; load(); });
+$("logoutBtn").addEventListener("click", () => signOut(auth));
+</script>
+</body>
+</html>
