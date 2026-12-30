@@ -3,6 +3,7 @@
 // ============================================================
 // v31 (30 Dec 2026): Quick Access + Settings list also open Deposit Review
 //   (deposit-review-admin.html) and Lifetime Offer Income. Nothing else changed.
+// v32 (30 Dec 2026): + Bot Accounts (bot-accounts-admin.html).
 // v30 (22 Dec 2026): default referral levels = 10 (8/4/2/1/1/1/1/1/0.5/0.5),
 //   same as server v3.9. "Use default" in Business Settings fills all 10.
 //
@@ -1304,6 +1305,9 @@ function renderDashboard() {
                     <a href="offer-income-admin.html" class="btn-direct-offer" style="background:rgba(251,191,36,.12);border-color:rgba(251,191,36,.45);color:#fbbf24;">
                         <i class="bi bi-cash-coin"></i> Offer Income
                     </a>
+                    <a href="bot-accounts-admin.html" class="btn-direct-offer" style="background:rgba(248,113,113,.12);border-color:rgba(248,113,113,.45);color:#f87171;">
+                        <i class="bi bi-robot"></i> Bot Accounts
+                    </a>
                 </div>
             </div>
 
@@ -2282,6 +2286,10 @@ function renderSettingsTab() {
                     <div class="info-row" style="padding:12px 0;display:flex;justify-content:space-between;align-items:center;">
                         <span class="label"><i class="bi bi-cash-coin" style="color:#fbbf24;"></i> Lifetime Offer Income</span>
                         <a href="offer-income-admin.html" class="btn-direct-offer" style="padding:6px 14px;font-size:0.75rem;">Open →</a>
+                    </div>
+                    <div class="info-row" style="padding:12px 0;display:flex;justify-content:space-between;align-items:center;">
+                        <span class="label"><i class="bi bi-robot" style="color:#f87171;"></i> Bot Accounts</span>
+                        <a href="bot-accounts-admin.html" class="btn-direct-offer" style="padding:6px 14px;font-size:0.75rem;">Open →</a>
                     </div>
                 </div>
             </div>
