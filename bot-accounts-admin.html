@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Bot Accounts — Admin Panel</title>
+<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+<link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🤖</text></svg>">
+<style>
+:root { color-scheme: dark; --bg: #080e1a; --panel: #132237; --line: #263b58; --muted: #93a4bd; }
+* { box-sizing: border-box; font-family: Inter, system-ui, sans-serif; }
+body { margin: 0; background: var(--bg); color: #edf3ff; min-height: 100vh; }
+.navbar-custom { background: #0b1424; border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 10; }
+.wrap { max-width: 1300px; margin: auto; padding: 24px 16px; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 18px; margin-bottom: 18px; }
+.muted, .small-note { color: var(--muted); } .small-note { font-size: .82rem; }
+.mono { font-family: ui-monospace, monospace !important; word-break: break-all; }
+.form-control, .form-select { background: #0c1728; color: #edf3ff; border-color: #304560; }
+.form-control:focus, .form-select:focus { background: #0c1728; color: #fff; border-color: #4b91e2; box-shadow: none; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+.stat { background: #0f1c30; border: 1px solid var(--line); border-radius: 14px; padding: 14px; }
+.stat b { display: block; font-size: 1.6rem; font-weight: 800; }
+.stat span { color: var(--muted); font-size: .8rem; }
+table { width: 100%; border-collapse: collapse; font-size: .85rem; }
+th, td { padding: 9px 8px; border-bottom: 1px solid var(--line); vertical-align: top; text-align: left; }
+th { color: var(--muted); font-weight: 600; position: sticky; top: 0; background: var(--panel); z-index: 2; }
+tr.money td { background: rgba(251, 191, 36, .07); }
+.flag { display: inline-block; margin: 1px 2px 1px 0; border-radius: 8px; padding: 2px 8px; font-size: .72rem; font-weight: 700; background: #1c2f49; color: #b9c8df; }
+.flag.bad { background: #5a2a1d; color: #ffb08a; } .flag.good { background: #173f31; color: #70e6a7; } .flag.gold { background: #5c4a17; color: #ffd66b; }
+.table-wrap { max-height: 70vh; overflow: auto; border-radius: 12px; }
+.auth-screen { display: flex; justify-content: center; align-items: center; min-height: 100vh; padding: 16px; color: var(--muted); }
+.auth-box { width: 100%; max-width: 440px; background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 26px; color: #edf3ff; }
+.progress { background: #0c1728; height: 10px; }
+input[type=checkbox] { width: 17px; height: 17px; accent-color: #22c55e; }
+</style>
+</head>
+<body>
+<div id="authScreen" class="auth-screen"><div id="authBox" class="auth-box text-center"><div class="spinner-border text-success mb-3"></div><div>Checking authentication...</div></div></div>
+
+<div id="mainContent" style="display:none">
+  <nav class="navbar navbar-custom py-3">
+    <div class="container-fluid px-3 d-flex justify-content-between gap-3 flex-wrap">
+      <a class="navbar-brand text-white fw-bold text-decoration-none" href="index.html"><i class="bi bi-arrow-left me-2"></i>Main Admin</a>
+      <div class="fw-bold text-danger align-self-center"><i class="bi bi-robot me-2"></i>Bot Accounts</div>
+      <div class="d-flex align-items-center gap-2 flex-wrap">
+        <span id="adminEmail" class="small-note"></span>
+        <button id="logoutBtn" class="btn btn-outline-danger btn-sm"><i class="bi bi-box-arrow-right me-1"></i>Logout</button>
+      </div>
+    </div>
+  </nav>
+  <main class="wrap">
+    <div class="panel small-note">
+      Bots created many <b>login accounts with fake e-mails</b> (for example <span class="mono">zz1337…@gmail.com</span>).
+      Here you can find them and <b>switch them off</b>: the login is disabled and, if the account has a member record, it is marked <b>banned</b>.
+      <b>Nothing is deleted</b> and every step can be undone with <b>Enable</b>.
+      Accounts with money in a wallet are shown in <span class="flag gold">yellow</span> and are <b>not selected automatically</b> — check them first.
+      Every action needs the Admin PIN.
+    </div>
+
+    <div class="d-flex gap-2 flex-wrap mb-3">
+      <button id="scanBtn" class="btn btn-info"><i class="bi bi-search me-1"></i>Scan all login accounts</button>
+      <span id="scanInfo" class="small-note align-self-center"></span>
+    </div>
+
+    <div id="stats" class="stats mb-3" style="display:none"></div>
+
+    <div id="tools" class="panel" style="display:none">
+      <div class="d-flex gap-2 flex-wrap align-items-center mb-3">
+        <select id="filter" class="form-select" style="max-width:300px">
+          <option value="zz">E-mail starts with "zz" (bot pattern)</option>
+          <option value="norec">Login without member record</option>
+          <option value="all">All suspicious</option>
+        </select>
+        <select id="state" class="form-select" style="max-width:200px">
+          <option value="active">Still active</option>
+          <option value="disabled">Already disabled</option>
+          <option value="any">Any</option>
+        </select>
+        <input id="search" class="form-control" style="max-width:300px" placeholder="Search e-mail or UID...">
+        <span id="count" class="small-note"></span>
+      </div>
+      <div class="d-flex gap-2 flex-wrap mb-3">
+        <button id="selNoMoney" class="btn btn-outline-light btn-sm"><i class="bi bi-check2-all me-1"></i>Select all shown (no money)</button>
+        <button id="selNone" class="btn btn-outline-secondary btn-sm">Clear selection</button>
+        <button id="disableBtn" class="btn btn-danger btn-sm"><i class="bi bi-slash-circle me-1"></i>Disable + ban selected (<span id="selCount">0</span>)</button>
+        <button id="enableBtn" class="btn btn-outline-success btn-sm"><i class="bi bi-arrow-counterclockwise me-1"></i>Enable selected (undo)</button>
+      </div>
+      <div id="progressBox" class="mb-3" style="display:none">
+        <div class="progress mb-1"><div id="bar" class="progress-bar bg-danger" style="width:0%"></div></div>
+        <div id="progressText" class="small-note"></div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th style="width:34px"><input type="checkbox" id="checkAll" title="Select all shown"></th><th>E-mail / UID</th><th>Created</th><th>Last sign-in</th><th>Status</th><th>Member record</th><th>Why</th></tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+      <div id="more" class="small-note mt-2"></div>
+    </div>
+  </main>
+</div>
+
+<script type="module">
+// BOT-ACCOUNTS-ADMIN v1 (30 Dec 2026). Uses the server function adminBotSweep
+// (admin + Admin PIN). Never deletes anything.
+import { initializeApp, getApps } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js";
+import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
+import { getFunctions, httpsCallable } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-functions.js";
+
+const firebaseConfig = {
+  apiKey: "AIzaSyAz-TLmOhiy-_vHHmIjW8gyIOqTR_PT9o0",
+  authDomain: "rnd2-70080.firebaseapp.com",
+  databaseURL: "https://rnd2-70080-default-rtdb.asia-southeast1.firebasedatabase.app",
+  projectId: "rnd2-70080",
+  storageBucket: "rnd2-70080.firebasestorage.app",
+  messagingSenderId: "468625887938",
+  appId: "1:468625887938:web:5cb4ddbcf31b6fc0a4615b",
+  measurementId: "G-ELVJD5NQKB"
+};
+const app = getApps().length ? getApps()[0] : initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const fns = getFunctions(app, "asia-southeast1");
+const sweepFn = httpsCallable(fns, "adminBotSweep", { timeout: 300000 });
+const ADMIN_EMAILS = ["randigital236@gmail.com"];
+const SHOW_MAX = 1000;
+
+const $ = id => document.getElementById(id);
+const num = v => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
+const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fdt = t => t ? new Date(Number(t)).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }) : "—";
+
+let data = null, pin = "", shown = [];
+const selected = new Set();
+
+function showAuth(html) { $("mainContent").style.display = "none"; $("authScreen").style.display = "flex"; $("authBox").innerHTML = html; }
+function showLogin(msg = "") {
+  showAuth(`<h5 class="fw-bold mb-1"><i class="bi bi-shield-lock text-success me-2"></i>Admin Login</h5>
+    ${msg ? `<div class="alert alert-danger py-2 small">${esc(msg)}</div>` : ""}
+    <form id="lf" class="text-start"><input id="le" type="email" class="form-control mb-2" placeholder="Admin email" autocomplete="username" required>
+    <input id="lp" type="password" class="form-control mb-3" placeholder="Password" autocomplete="current-password" required>
+    <button id="lb" class="btn btn-success w-100" type="submit">Login</button></form>`);
+  $("lf").addEventListener("submit", async e => { e.preventDefault(); $("lb").disabled = true;
+    try { await signInWithEmailAndPassword(auth, $("le").value.trim(), $("lp").value); } catch (err) { showLogin("Login failed: " + (err.code || err.message)); } });
+}
+onAuthStateChanged(auth, user => {
+  if (!user) { showLogin(); return; }
+  if (!ADMIN_EMAILS.includes(String(user.email || "").toLowerCase())) { showAuth(`<h5 class="text-danger">Access Denied</h5><button id="dl" class="btn btn-outline-light w-100 mt-2">Logout</button>`); $("dl").onclick = () => signOut(auth); return; }
+  $("authScreen").style.display = "none"; $("mainContent").style.display = "block"; $("adminEmail").textContent = user.email;
+});
+$("logoutBtn").onclick = () => signOut(auth);
+
+function askPin() {
+  if (pin) return pin;
+  const p = prompt("Admin PIN:");
+  if (!p) return null;
+  pin = p.trim(); return pin;
+}
+async function call(payload) {
+  const p = askPin(); if (!p) throw new Error("Admin PIN needed.");
+  try { return (await sweepFn({ ...payload, pin: p })).data || {}; }
+  catch (e) { if (/PIN/i.test(e.message || "")) pin = ""; throw e; }
+}
+
+$("scanBtn").onclick = async () => {
+  $("scanBtn").disabled = true;
+  $("scanInfo").innerHTML = `<span class="spinner-border spinner-border-sm me-2"></span>Scanning all login accounts… (can take 1–2 minutes)`;
+  try {
+    const r = await call({ action: "scan" });
+    if (!r.ok) throw new Error(r.error || "Scan failed");
+    data = r; selected.clear();
+    $("scanInfo").textContent = `Scanned ${r.totalLogins} login accounts at ${fdt(Date.now())} (${Math.round(num(r.serverMs) / 1000)} s).`;
+    paintStats(); $("tools").style.display = "block"; render();
+  } catch (e) {
+    $("scanInfo").innerHTML = `<span class="text-danger">❌ ${esc(e.message || e.code)}</span>`;
+  } finally { $("scanBtn").disabled = false; }
+};
+
+function paintStats() {
+  const L = data.list;
+  const active = L.filter(r => !r.disabled);
+  const withMoney = L.filter(r => r.money > 0);
+  $("stats").style.display = "grid";
+  $("stats").innerHTML = [
+    [data.totalLogins, "All login accounts"],
+    [data.zz, 'E-mail starts with "zz"'],
+    [data.noRecord, "Login without member record"],
+    [active.length, "Suspicious, still active"],
+    [L.length - active.length, "Already disabled"],
+    [withMoney.length, "Suspicious with money (check!)"]
+  ].map(([n, t]) => `<div class="stat"><b>${num(n)}</b><span>${esc(t)}</span></div>`).join("");
+}
+
+function render() {
+  if (!data) return;
+  const f = $("filter").value, st = $("state").value, q = $("search").value.trim().toLowerCase();
+  shown = data.list.filter(r =>
+    (f === "all" || (f === "zz" && r.why.includes("zz_email")) || (f === "norec" && r.why.includes("no_record"))) &&
+    (st === "any" || (st === "active" && !r.disabled) || (st === "disabled" && r.disabled)) &&
+    (!q || (r.email + " " + r.uid + " " + r.name).toLowerCase().includes(q)));
+  $("count").textContent = `${shown.length} shown`;
+  const part = shown.slice(0, SHOW_MAX);
+  $("rows").innerHTML = part.map(r => `<tr class="${r.money > 0 ? "money" : ""}">
+    <td><input type="checkbox" data-uid="${esc(r.uid)}" ${selected.has(r.uid) ? "checked" : ""}></td>
+    <td><b>${esc(r.email || "(no e-mail)")}</b>${r.name ? `<div class="small-note">${esc(r.name)}</div>` : ""}<div class="small-note mono">${esc(r.uid)}</div></td>
+    <td>${esc(fdt(r.created))}</td>
+    <td>${esc(fdt(r.lastSignIn))}</td>
+    <td>${r.disabled ? '<span class="flag bad">disabled</span>' : '<span class="flag good">active</span>'}${r.banned ? '<span class="flag bad">banned</span>' : ""}${r.verified ? '<span class="flag">e-mail verified</span>' : ""}</td>
+    <td>${r.hasRecord ? `yes${r.money > 0 ? `<div><span class="flag gold">money $${r.money.toFixed(2)}</span></div>` : ""}` : '<span class="muted">no</span>'}</td>
+    <td>${r.why.map(w => w === "zz_email" ? '<span class="flag bad">zz e-mail</span>' : '<span class="flag">no record</span>').join("")}</td>
+  </tr>`).join("") || `<tr><td colspan="7" class="muted">Nothing here.</td></tr>`;
+  $("more").textContent = shown.length > SHOW_MAX ? `Showing the first ${SHOW_MAX} of ${shown.length}. "Select all shown" still selects all ${shown.length}.` : "";
+  $("checkAll").checked = part.length > 0 && part.every(r => selected.has(r.uid));
+  $("selCount").textContent = selected.size;
+}
+["filter", "state"].forEach(id => $(id).addEventListener("change", render));
+$("search").addEventListener("input", render);
+$("rows").addEventListener("change", e => {
+  const c = e.target.closest("input[data-uid]"); if (!c) return;
+  c.checked ? selected.add(c.dataset.uid) : selected.delete(c.dataset.uid);
+  $("selCount").textContent = selected.size;
+});
+$("checkAll").addEventListener("change", e => {
+  shown.slice(0, SHOW_MAX).forEach(r => e.target.checked ? selected.add(r.uid) : selected.delete(r.uid));
+  render();
+});
+$("selNoMoney").onclick = () => { shown.forEach(r => { if (!(r.money > 0)) selected.add(r.uid); }); render(); };
+$("selNone").onclick = () => { selected.clear(); render(); };
+
+async function bulk(enable) {
+  const uids = [...selected];
+  if (!uids.length) return alert("Select accounts first.");
+  const withMoney = data.list.filter(r => selected.has(r.uid) && r.money > 0);
+  let msg = enable
+    ? `ENABLE ${uids.length} account(s) again?\n\nTheir login works again and a ban set by this page is removed.`
+    : `DISABLE ${uids.length} account(s)?\n\n• Login is switched off and sessions are ended\n• Member records (if any) are marked banned\n• Nothing is deleted — you can undo with "Enable".`;
+  if (!enable && withMoney.length) msg += `\n\n⚠️ ${withMoney.length} of them have money in a wallet. Their money is NOT touched.`;
+  if (!confirm(msg)) return;
+  ["disableBtn", "enableBtn", "scanBtn"].forEach(id => $(id).disabled = true);
+  $("progressBox").style.display = "block";
+  let done = 0, skipped = 0; const errs = [];
+  try {
+    for (let i = 0; i < uids.length; i += 200) {
+      const part = uids.slice(i, i + 200);
+      $("progressText").textContent = `Working… ${i} / ${uids.length}`;
+      const r = await call({ action: enable ? "enable" : "disable", uids: part });
+      if (!r.ok) throw new Error(r.error || "Failed");
+      done += num(r.done); skipped += num(r.skipped); errs.push(...(r.errors || []));
+      part.forEach(u => { const row = data.list.find(x => x.uid === u); if (row) { row.disabled = !enable; if (row.hasRecord) row.banned = !enable ? true : row.banned; } });
+      $("bar").style.width = `${Math.round(((i + part.length) / uids.length) * 100)}%`;
+    }
+    $("progressText").textContent = `✅ Done: ${done} account(s) ${enable ? "enabled" : "disabled"}${skipped ? `, ${skipped} skipped (admin)` : ""}${errs.length ? `, ${errs.length} error(s): ${errs.slice(0, 3).join(" | ")}` : ""}.`;
+    selected.clear(); paintStats(); render();
+  } catch (e) {
+    $("progressText").innerHTML = `<span class="text-danger">❌ ${esc(e.message || e.code)} — ${done} done before the error. Press "Scan" again to see the current state.</span>`;
+  } finally { ["disableBtn", "enableBtn", "scanBtn"].forEach(id => $(id).disabled = false); }
+}
+$("disableBtn").onclick = () => bulk(false);
+$("enableBtn").onclick = () => bulk(true);
+</script>
+</body>
+</html>
