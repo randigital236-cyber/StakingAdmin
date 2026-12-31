@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Admin 2-Step (Google Authenticator) — Admin Panel</title>
+<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+<link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🔐</text></svg>">
+<style>
+:root { color-scheme: dark; --bg: #080e1a; --panel: #132237; --line: #263b58; --muted: #93a4bd; }
+* { box-sizing: border-box; font-family: Inter, system-ui, sans-serif; }
+body { margin: 0; background: var(--bg); color: #edf3ff; min-height: 100vh; }
+.navbar-custom { background: #0b1424; border-bottom: 1px solid var(--line); }
+.wrap { max-width: 640px; margin: auto; padding: 28px 16px; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 22px; margin-bottom: 18px; }
+.muted { color: var(--muted); }
+.form-control { background: #0c1728; color: #edf3ff; border-color: #304560; }
+.form-control:focus { background: #0c1728; color: #fff; border-color: #4b91e2; box-shadow: none; }
+.code-input { font-size: 1.6rem; letter-spacing: .5em; text-align: center; font-weight: 800; }
+#qr { background: #fff; padding: 12px; border-radius: 12px; display: inline-block; }
+.key { font-family: ui-monospace, monospace; word-break: break-all; background: #0c1728; border: 1px dashed #304560; border-radius: 10px; padding: 10px; }
+.step { display: flex; gap: 12px; margin-bottom: 12px; }
+.step b.n { flex: 0 0 28px; height: 28px; border-radius: 50%; background: #1d4ed8; display: grid; place-items: center; font-size: .85rem; }
+.ok-box { background: #173f31; border: 1px solid #22c55e; color: #bbf7d0; border-radius: 12px; padding: 14px; }
+</style>
+</head>
+<body>
+<nav class="navbar navbar-custom py-3">
+  <div class="container-fluid px-3 d-flex justify-content-between">
+    <a class="navbar-brand text-white fw-bold text-decoration-none" href="index.html"><i class="bi bi-arrow-left me-2"></i>Main Admin</a>
+    <div class="fw-bold text-info align-self-center"><i class="bi bi-shield-lock me-2"></i>2-Step Login</div>
+    <button id="logoutBtn" class="btn btn-outline-danger btn-sm" style="display:none">Logout</button>
+  </div>
+</nav>
+<main class="wrap">
+  <div id="msg" class="alert" style="display:none;white-space:pre-wrap"></div>
+  <div id="box" class="panel text-center muted"><div class="spinner-border text-info"></div><div class="mt-2">Checking...</div></div>
+</main>
+
+<script type="module">
+// ADMIN-2FA v1 (31 Dec 2026). Adds Google Authenticator (TOTP) as a second
+// step to the admin login. Needs: Identity Platform + TOTP switched on.
+import { initializeApp, getApps } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js";
+import {
+  getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut, multiFactor,
+  TotpMultiFactorGenerator, getMultiFactorResolver, EmailAuthProvider, reauthenticateWithCredential
+} from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
+
+const firebaseConfig = {
+  apiKey: "AIzaSyAz-TLmOhiy-_vHHmIjW8gyIOqTR_PT9o0",
+  authDomain: "rnd2-70080.firebaseapp.com",
+  databaseURL: "https://rnd2-70080-default-rtdb.asia-southeast1.firebasedatabase.app",
+  projectId: "rnd2-70080",
+  storageBucket: "rnd2-70080.firebasestorage.app",
+  messagingSenderId: "468625887938",
+  appId: "1:468625887938:web:5cb4ddbcf31b6fc0a4615b",
+  measurementId: "G-ELVJD5NQKB"
+};
+const app = getApps().length ? getApps()[0] : initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const ADMIN = "randigital236@gmail.com";
+const $ = (id) => document.getElementById(id);
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const box = (html) => { $("box").className = "panel"; $("box").innerHTML = html; };
+const msg = (text, kind = "danger") => { const m = $("msg"); if (!text) { m.style.display = "none"; return; } m.className = "alert alert-" + kind; m.textContent = text; m.style.display = "block"; };
+const nice = (e) => {
+  const c = (e && e.code) || "";
+  if (c === "auth/invalid-verification-code") return "Wrong code. Look at Google Authenticator and type the newest 6 digits.";
+  if (c === "auth/wrong-password" || c === "auth/invalid-credential" || c === "auth/invalid-login-credentials") return "Wrong email or password.";
+  if (c === "auth/too-many-requests") return "Too many tries. Please wait a few minutes.";
+  if (c === "auth/operation-not-allowed" || /TOTP|not enabled|MFA/i.test((e && e.message) || "")) return "Google Authenticator is not switched on in Firebase yet (Step 1 in Cloud Shell).";
+  return (e && (e.message || c)) || "Something went wrong.";
+};
+
+// ---------- login (works with or without the second step) ----------
+function showLogin() {
+  $("logoutBtn").style.display = "none";
+  box(`<h5 class="fw-bold mb-3"><i class="bi bi-shield-lock text-success me-2"></i>Admin Login</h5>
+    <form id="lf"><input id="le" type="email" class="form-control mb-2" placeholder="Admin email" autocomplete="username" required>
+    <input id="lp" type="password" class="form-control mb-3" placeholder="Password" autocomplete="current-password" required>
+    <button id="lb" class="btn btn-success w-100" type="submit">Login</button></form>`);
+  $("lf").onsubmit = async (e) => {
+    e.preventDefault(); msg(""); $("lb").disabled = true;
+    try { await signInWithEmailAndPassword(auth, $("le").value.trim(), $("lp").value); }
+    catch (err) {
+      if (err.code === "auth/multi-factor-auth-required") { await secondStep(err); }
+      else { msg(nice(err)); $("lb").disabled = false; }
+    }
+  };
+}
+async function secondStep(err) {
+  const resolver = getMultiFactorResolver(auth, err);
+  const hint = resolver.hints.find((h) => h.factorId === TotpMultiFactorGenerator.FACTOR_ID);
+  if (!hint) { msg("This account needs a second step that this page does not support."); return; }
+  box(`<h5 class="fw-bold mb-2">Google Authenticator code</h5>
+    <p class="muted small">Open Google Authenticator on your phone and type the 6-digit code for <b>RND Admin</b>.</p>
+    <input id="tc" class="form-control code-input mb-3" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="000000">
+    <button id="tb" class="btn btn-success w-100">Verify</button>`);
+  $("tc").focus();
+  $("tb").onclick = async () => {
+    msg(""); $("tb").disabled = true;
+    try { await resolver.resolveSignIn(TotpMultiFactorGenerator.assertionForSignIn(hint.uid, $("tc").value.trim())); }
+    catch (e2) { msg(nice(e2)); $("tb").disabled = false; }
+  };
+}
+
+// ---------- status / setup ----------
+onAuthStateChanged(auth, (user) => {
+  if (!user) return showLogin();
+  if (String(user.email || "").toLowerCase() !== ADMIN) { box(`<h5 class="text-danger">Access denied</h5>`); $("logoutBtn").style.display = "inline-block"; return; }
+  $("logoutBtn").style.display = "inline-block";
+  showStatus(user);
+});
+$("logoutBtn").onclick = () => signOut(auth);
+
+function showStatus(user) {
+  const factors = multiFactor(user).enrolledFactors.filter((f) => f.factorId === TotpMultiFactorGenerator.FACTOR_ID);
+  if (factors.length) {
+    box(`<div class="ok-box mb-3"><b><i class="bi bi-check-circle me-2"></i>Google Authenticator is ON</b><br>
+      <span class="small">Every admin login now needs the 6-digit code from your phone.</span></div>
+      ${factors.map((f) => `<div class="small muted">Added: ${esc(f.displayName || "Authenticator")} · ${esc(new Date(f.enrollmentTime).toLocaleString("en-IN"))}</div>`).join("")}
+      <hr class="border-secondary">
+      <div class="small muted mb-2">Lost your phone? Remove it here (needs your password), then add the new phone.</div>
+      <button id="rm" class="btn btn-outline-danger btn-sm">Remove Authenticator</button>`);
+    $("rm").onclick = () => removeFactor(user, factors[0]);
+    return;
+  }
+  box(`<h5 class="fw-bold mb-2"><i class="bi bi-phone me-2"></i>Add Google Authenticator</h5>
+    <p class="muted small mb-3">After this, logging in to the admin panel needs your password <b>and</b> a 6-digit code from your phone.</p>
+    <div class="step"><b class="n">1</b><div>Install <b>Google Authenticator</b> on your phone (Play Store / App Store).</div></div>
+    <div class="step"><b class="n">2</b><div>Type your admin password below and press <b>Start</b>.</div></div>
+    <input id="pw" type="password" class="form-control mb-3" placeholder="Admin password" autocomplete="current-password">
+    <button id="st" class="btn btn-info w-100">Start</button>`);
+  $("st").onclick = () => startSetup(user);
+}
+
+async function reauth(user, pw) {
+  await reauthenticateWithCredential(user, EmailAuthProvider.credential(user.email, pw));
+}
+
+async function startSetup(user) {
+  msg(""); $("st").disabled = true;
+  try {
+    await reauth(user, $("pw").value);
+    const session = await multiFactor(user).getSession();
+    const secret = await TotpMultiFactorGenerator.generateSecret(session);
+    const url = secret.generateQrCodeUrl(user.email, "RND Admin");
+    box(`<h5 class="fw-bold mb-3">Scan with Google Authenticator</h5>
+      <div class="step"><b class="n">3</b><div>In Google Authenticator press <b>+</b> → <b>Scan a QR code</b> and scan this:</div></div>
+      <div class="text-center mb-3"><div id="qr"></div></div>
+      <div class="small muted mb-1">Can't scan? Choose "Enter a setup key" and type this key:</div>
+      <div class="key mb-3">${esc(secret.secretKey)}</div>
+      <div class="step"><b class="n">4</b><div>Type the 6-digit code that now shows in the app for <b>RND Admin</b>:</div></div>
+      <input id="ec" class="form-control code-input mb-3" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="000000">
+      <button id="eb" class="btn btn-success w-100">Turn on</button>
+      <div class="small text-warning mt-3"><i class="bi bi-exclamation-triangle me-1"></i>Never show this QR code or key to anyone. Take no screenshot of it.</div>`);
+    new QRCode($("qr"), { text: url, width: 200, height: 200 });
+    $("ec").focus();
+    $("eb").onclick = async () => {
+      msg(""); $("eb").disabled = true;
+      try {
+        await multiFactor(user).enroll(TotpMultiFactorGenerator.assertionForEnrollment(secret, $("ec").value.trim()), "Google Authenticator");
+        msg("✅ Google Authenticator is ON. Next admin login will ask for the code.", "success");
+        showStatus(auth.currentUser);
+      } catch (e2) { msg(nice(e2)); $("eb").disabled = false; }
+    };
+  } catch (e) {
+    msg(nice(e)); showStatus(user);
+  }
+}
+
+async function removeFactor(user, f) {
+  const pw = prompt("Type your admin password to remove Google Authenticator:");
+  if (!pw) return;
+  if (!confirm("Remove Google Authenticator? Admin login will need only the password until you add it again.")) return;
+  try {
+    await reauth(user, pw);
+    await multiFactor(user).unenroll(f);
+    msg("Google Authenticator removed. Add it again with your new phone.", "warning");
+    showStatus(auth.currentUser);
+  } catch (e) {
+    if (e.code === "auth/multi-factor-auth-required") { msg("Please log out and log in again (with the code), then try again."); return; }
+    msg(nice(e));
+  }
+}
+</script>
+</body>
+</html>
