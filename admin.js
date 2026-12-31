@@ -4,6 +4,8 @@
 // v31 (30 Dec 2026): Quick Access + Settings list also open Deposit Review
 //   (deposit-review-admin.html) and Lifetime Offer Income. Nothing else changed.
 // v32 (30 Dec 2026): + Bot Accounts (bot-accounts-admin.html).
+// v33 (31 Dec 2026): admin login asks for the Google Authenticator code (2-step),
+//   + Quick Access link to admin-2fa.html. Nothing else changed.
 // v30 (22 Dec 2026): default referral levels = 10 (8/4/2/1/1/1/1/1/0.5/0.5),
 //   same as server v3.9. "Use default" in Business Settings fills all 10.
 //
@@ -123,7 +125,7 @@
 // ============================================================
 
 import { initializeApp } from "firebase/app";
-import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged } from "firebase/auth";
+import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged, getMultiFactorResolver, TotpMultiFactorGenerator } from "firebase/auth";
 import { getDatabase, ref, get, update, set, onValue, remove, runTransaction, push, query, orderByChild, equalTo, limitToLast } from "firebase/database";
 import { getFunctions, httpsCallable } from "firebase/functions";
 
@@ -438,7 +440,26 @@ document.getElementById('loginForm').addEventListener('submit', async function(e
     btn.disabled = true;
     btn.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>Logging in...';
     try {
-        await signInWithEmailAndPassword(auth, email, password);
+        try {
+            await signInWithEmailAndPassword(auth, email, password);
+        } catch (mfaErr) {
+            // v33: Google Authenticator (2-step) — ask for the 6-digit code
+            if (mfaErr.code !== 'auth/multi-factor-auth-required') throw mfaErr;
+            const resolver = getMultiFactorResolver(auth, mfaErr);
+            const hint = resolver.hints.find((h) => h.factorId === TotpMultiFactorGenerator.FACTOR_ID);
+            if (!hint) throw mfaErr;
+            for (let tries = 0; ; tries++) {
+                const code = (prompt('🔐 Google Authenticator\n\nType the 6-digit code for "RND Admin":') || '').trim();
+                if (!code) throw new Error('Login cancelled — Google Authenticator code needed.');
+                try {
+                    await resolver.resolveSignIn(TotpMultiFactorGenerator.assertionForSignIn(hint.uid, code));
+                    break;
+                } catch (codeErr) {
+                    if (codeErr.code === 'auth/invalid-verification-code' && tries < 2) { alert('❌ Wrong code. Try the newest code from the app.'); continue; }
+                    throw codeErr;
+                }
+            }
+        }
     } catch (error) {
         errorDiv.style.display = 'block';
         errorDiv.textContent = '❌ ' + error.message;
@@ -1307,6 +1328,9 @@ function renderDashboard() {
                     </a>
                     <a href="bot-accounts-admin.html" class="btn-direct-offer" style="background:rgba(248,113,113,.12);border-color:rgba(248,113,113,.45);color:#f87171;">
                         <i class="bi bi-robot"></i> Bot Accounts
+                    </a>
+                    <a href="admin-2fa.html" class="btn-direct-offer" style="background:rgba(56,189,248,.12);border-color:rgba(56,189,248,.45);color:#38bdf8;">
+                        <i class="bi bi-shield-lock"></i> 2-Step Login
                     </a>
                 </div>
             </div>
